@@ -37,7 +37,10 @@ float bitsf(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 bool h_nan(uint16_t h) { return (h & 0x7c00) == 0x7c00 && (h & 1023); }
 bool same16(uint16_t a, uint16_t b) { return a == b || (h_nan(a) && h_nan(b)); }
 bool same32(float a, float b) { return fbits(a) == fbits(b) || (std::isnan(a) && std::isnan(b)); }
-__attribute__((target("f16c"))) uint16_t hw16(float f) { return _cvtss_sh(f, _MM_FROUND_TO_NEAREST_INT); }
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("f16c")))
+#endif   // MSVC: the file is compiled /arch:AVX2 (engine/CMakeLists.txt), F16C included
+uint16_t hw16(float f) { return _cvtss_sh(f, _MM_FROUND_TO_NEAREST_INT); }
 
 // a finite half: mostly in `lo..hi` binades (exponent fields), sometimes anything finite (subnormals, zeros, both signs)
 uint16_t rnd_half(int lo, int hi, bool sign = true) {

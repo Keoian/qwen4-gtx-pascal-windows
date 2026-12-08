@@ -300,7 +300,7 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
                 break;
             case PfRingOp::SIGNAL: signal(o.step); break;
             case PfRingOp::WAIT: wait(o.step); break;
-            case PfRingOp::OUT:
+            case PfRingOp::OUT_ROWS:
                 if (rs_only) {
                     if (rows(fin_part) > 0)
                         k_pfr_out<<<grid_for((size_t) rows(fin_part) * N / 2), 256, 0, s>>>((const __half2*) (own_ag + (size_t) r0(fin_part) * N),

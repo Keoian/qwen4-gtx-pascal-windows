@@ -1,10 +1,5 @@
 #include "gguf.hpp"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -244,15 +239,14 @@ void Gguf::convert_small_tensors() {
 int Gguf::map_raw(const std::string& path, size_t want) {
     Map mp;
     mp.path = path;
-    mp.fd = open(path.c_str(), O_RDONLY);
-    if (mp.fd < 0) throw std::runtime_error("FNX_LATENT: cannot open " + path);
-    struct stat st;
-    fstat(mp.fd, &st);
-    mp.size = (size_t) st.st_size;
-    if (mp.size != want)
-        throw std::runtime_error("FNX_LATENT: " + path + " is " + std::to_string(mp.size) + " bytes, not the " + std::to_string(want));
-    mp.base = mmap(nullptr, mp.size, PROT_READ, MAP_SHARED, mp.fd, 0);
-    if (mp.base == MAP_FAILED) throw std::runtime_error("FNX_LATENT: cannot map " + path);
+    mp.fd = fnx_open(path);
+    if (!fnx_file_ok(mp.fd)) throw std::runtime_error("FNX_LATENT: cannot open " + path);
+    fnx_stat st;
+    if (!fnx_fstat(mp.fd, st)) throw std::runtime_error("FNX_LATENT: cannot stat " + path);
+    mp.m.size = (size_t) st.size;
+    if (mp.m.size != want)
+        throw std::runtime_error("FNX_LATENT: " + path + " is " + std::to_string(mp.m.size) + " bytes, not the " + std::to_string(want));
+    if (!fnx_map_file(mp.fd, mp.m.size, mp.m)) throw std::runtime_error("FNX_LATENT: cannot map " + path);
     maps_.push_back(mp);
     return (int) maps_.size() - 1;
 }
@@ -276,7 +270,7 @@ void Gguf::add_latent(const std::string& dir) {
         t.shard = shard;
         t.offset = off;
         t.nbytes = bytes;
-        t.data = shard >= 0 ? (const uint8_t*) maps_[(size_t) shard].base + off : nullptr;
+        t.data = shard >= 0 ? (const uint8_t*) maps_[(size_t) shard].m.base + off : nullptr;
         if (!tensors_.emplace(name, t).second) throw std::runtime_error("FNX_LATENT: " + name + " is in the skeleton already");
     };
     const int se = map_raw(dir + "/experts.bin", NLY * LAYER);
@@ -297,23 +291,22 @@ void Gguf::add_latent(const std::string& dir) {
 
 Gguf::~Gguf() {
     for (Map& mp : maps_) {
-        if (mp.base) munmap(mp.base, mp.size);
-        if (mp.fd >= 0) close(mp.fd);
+        fnx_unmap(mp.m);
+        fnx_close(mp.fd);
     }
 }
 
 void Gguf::load_shard(const std::string& path, bool meta) {
     Map mp;
     mp.path = path;
-    mp.fd = open(path.c_str(), O_RDONLY);
-    if (mp.fd < 0) throw std::runtime_error("gguf: cannot open " + path);
-    struct stat st;
-    fstat(mp.fd, &st);
-    mp.size = (size_t) st.st_size;
-    mp.base = mmap(nullptr, mp.size, PROT_READ, MAP_SHARED, mp.fd, 0);
-    if (mp.base == MAP_FAILED) throw std::runtime_error("gguf: mmap failed for " + path);
+    mp.fd = fnx_open(path);
+    if (!fnx_file_ok(mp.fd)) throw std::runtime_error("gguf: cannot open " + path);
+    fnx_stat st;
+    if (!fnx_fstat(mp.fd, st)) throw std::runtime_error("gguf: cannot stat " + path);
+    mp.m.size = (size_t) st.size;
+    if (!fnx_map_file(mp.fd, mp.m.size, mp.m)) throw std::runtime_error("gguf: mmap failed for " + path);
     maps_.push_back(mp);
-    Cur c{(const uint8_t*) mp.base, (const uint8_t*) mp.base + mp.size};
+    Cur c{(const uint8_t*) mp.m.base, (const uint8_t*) mp.m.base + mp.m.size};
     if (c.get<uint32_t>() != 0x46554747u) throw std::runtime_error("gguf: bad magic in " + path);
     c.get<uint32_t>();
     const uint64_t n_t = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
@@ -384,7 +377,7 @@ void Gguf::load_shard(const std::string& path, bool meta) {
         offs.push_back(c.get<uint64_t>());
         ts.push_back(t);
     }
-    const uint64_t data0 = ((uint64_t) (c.p - (const uint8_t*) mp.base) + align - 1) / align * align;
+    const uint64_t data0 = ((uint64_t) (c.p - (const uint8_t*) mp.m.base) + align - 1) / align * align;
     for (size_t i = 0; i < ts.size(); ++i) {
         Tensor& t = ts[i];
         const TypeInfo ti = type_info(t.type);
@@ -395,10 +388,10 @@ void Gguf::load_shard(const std::string& path, bool meta) {
                 throw std::runtime_error("gguf: tensor " + t.name + "'s element count overflows in " + path);
         if (__builtin_mul_overflow(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
             __builtin_add_overflow(data0, offs[i], &end) || __builtin_add_overflow(end, nbytes, &end) ||
-            end > mp.size)
+            end > mp.m.size)
             throw std::runtime_error("gguf: tensor " + t.name + " runs past the end of " + path);
         t.nbytes = (size_t) nbytes;
-        t.data = (const uint8_t*) mp.base + data0 + offs[i];
+        t.data = (const uint8_t*) mp.m.base + data0 + offs[i];
         t.shard = (int) maps_.size() - 1;
         t.offset = data0 + offs[i];
         tensors_[t.name] = t;
@@ -455,16 +448,16 @@ Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahea
     if (consumers < 1 || ahead < 1) throw std::runtime_error("stager: needs a consumer and a group ahead");
     bool no_direct = false;
     for (int s = 0; s < g.shards(); ++s) {
-        const int pf = ::open(g.shard_path(s).c_str(), O_RDONLY);
-        if (pf < 0) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
+        const fnx_file pf = fnx_open(g.shard_path(s));
+        if (!fnx_file_ok(pf)) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
         plain_fd_.push_back(pf);
-        // a file system without O_DIRECT (tmpfs) is read through the page cache: the same bytes, only slower
+        // a file system without O_DIRECT (tmpfs) is read through the page cache: the same bytes, only slower;
+        // Windows refuses it there too (win_compat.hpp), so every piece is read through the plain handle
         // FNX_KEEP_PAGE_CACHE=1 (model.cpp): read through the page cache as well, so the next load finds the files there
         static const bool cached = std::getenv("FNX_KEEP_PAGE_CACHE") && std::atoi(std::getenv("FNX_KEEP_PAGE_CACHE")) != 0;
-        if (cached) errno = EINVAL;
-        const int df = cached ? -1 : ::open(g.shard_path(s).c_str(), O_RDONLY | O_DIRECT);
-        if (df < 0 && errno != EINVAL) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
-        no_direct |= df < 0;
+        fnx_file df = fnx_file_bad();
+        if (!cached) fnx_open_direct(g.shard_path(s), df);   // refuses (false) where O_DIRECT is not there; throws on a real error, as before
+        no_direct |= !fnx_file_ok(df);
         direct_fd_.push_back(df);
     }
     if (no_direct) std::fprintf(stderr, "gguf: the model's file system refuses O_DIRECT: read through the page cache\n");
@@ -519,11 +512,10 @@ Stager::~Stager() {
     }
     cv_.notify_all();
     reader_.join();
-    for (G& gr : groups_) std::free(gr.buf);
-    for (uint8_t* b : free_) std::free(b);
-    for (int fd : plain_fd_) ::close(fd);
-    for (int fd : direct_fd_)
-        if (fd >= 0) ::close(fd);
+    for (G& gr : groups_) fnx_aligned_free(gr.buf);
+    for (uint8_t* b : free_) fnx_aligned_free(b);
+    for (fnx_file fd : plain_fd_) fnx_close(fd);
+    for (fnx_file fd : direct_fd_) fnx_close(fd);
 }
 
 void Stager::run() {
@@ -539,7 +531,7 @@ void Stager::run() {
         try {
             if (!buf) {
                 void* p = nullptr;
-                if (posix_memalign(&p, PAGE, std::max(buf_bytes_, PAGE)))
+                if (fnx_memalign(&p, PAGE, std::max(buf_bytes_, PAGE)))
                     throw std::runtime_error("stager: " + std::to_string(buf_bytes_ >> 20) + " MiB for a group's buffer");
                 buf = (uint8_t*) p;
             }
@@ -577,19 +569,20 @@ void Stager::read_group(G& gr) {
                     const Span& s = *pieces[i].s;
                     const uint64_t fo = s.off + pieces[i].k, n = std::min(PIECE, s.len - pieces[i].k);
                     const uint64_t file = g_.shard_size(s.shard), valid = std::min(n, file - fo);   // the span's last page may pass the end
-                    if (mincore((void*) (g_.shard_base(s.shard) + fo), valid, inc.data()) != 0)
+                    if (!fnx_mincore((const void*) (g_.shard_base(s.shard) + fo), valid, inc.data()))
                         throw std::runtime_error(std::string("stager: mincore: ") + std::strerror(errno));
                     bool cached = gr.spec.cached;
                     if (!cached) {
                         cached = true;
                         for (uint64_t p = 0; p < (valid + PAGE - 1) / PAGE; ++p) cached &= inc[p] & 1;
                     }
-                    const int fd = cached || direct_fd_[(size_t) s.shard] < 0 ? plain_fd_[(size_t) s.shard] : direct_fd_[(size_t) s.shard];
+                    const fnx_file fd = cached || !fnx_file_ok(direct_fd_[(size_t) s.shard]) ? plain_fd_[(size_t) s.shard]
+                                                                                             : direct_fd_[(size_t) s.shard];
                     uint8_t* dst = gr.buf + s.at + pieces[i].k;
                     uint64_t got = 0;
                     while (got < valid) {
                         // O_DIRECT reads whole pages: the last piece of a file asks past its end and gets what is there
-                        const ssize_t k = ::pread(fd, dst + got, (size_t) (n - got), (off_t) (fo + got));
+                        const ssize_t k = fnx_pread(fd, dst + got, (size_t) (n - got), fo + got);
                         if (k < 0 && errno == EINTR) continue;
                         if (k <= 0)
                             throw std::runtime_error("stager: read of " + g_.shard_path(s.shard) + " at " + std::to_string(fo + got) + ": " +

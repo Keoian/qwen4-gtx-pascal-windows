@@ -32,8 +32,8 @@ if(NOT STRATA_GGML_DIR OR NOT EXISTS "${STRATA_GGML_DIR}/ggml/src/ggml-cuda/vecd
   message(FATAL_ERROR "-DSTRATA_GGML_DIR=<llama.cpp checkout at 3cf03257f219afbe7334045ff7c6a06ac68c627d> is required "
                       "(build.sh fetches it); got '${STRATA_GGML_DIR}'")
 endif()
-if(NOT STRATA_SPLIT_ARCH STREQUAL "60")
-  message(WARNING "STRATA_SPLIT_ARCH=${STRATA_SPLIT_ARCH}: this release has only been built and run for sm_60 (Tesla P100)")
+if(NOT STRATA_SPLIT_ARCH MATCHES "^(60|61)$")
+  message(WARNING "STRATA_SPLIT_ARCH=${STRATA_SPLIT_ARCH}: this release has only been built and run for sm_60 (Tesla P100) and sm_61 (GeForce 10-series, Scream-1070)")
 endif()
 
 if(STRATA_BUILD_TESTS)
@@ -42,7 +42,7 @@ endif()
 add_subdirectory(${SCREAM_ENGINE_DIR} split)
 
 # p100_compat.h is force-included in every CUDA source (sm_60 has no dp4a or nanosleep), as in the production build
-foreach(_t strata-split-2 strata-split-3 strata-split-4 split_fnx_run split_moe_tile_test split_cpu_exact_gpu_test)
+foreach(_t strata-split-1 strata-split-2 strata-split-3 strata-split-4 split_fnx_run split_moe_tile_test split_cpu_exact_gpu_test)
   if(TARGET ${_t})
     target_compile_options(${_t} PRIVATE
                            "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/engine/p100_compat.h>")

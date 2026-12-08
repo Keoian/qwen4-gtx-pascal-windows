@@ -1,7 +1,8 @@
 # strata-split: the opt-in engine that splits EVERY layer of Qwen3.8-Flash-Next across 2-4 NVIDIA or AMD cards (sFNX, MIT,
 # Copyright (c) 2026 John Fink, https://github.com/johnfink8/sfnx; third_party/sfnx/NOTICE.md).  Its own executable, one per card
 # count and architecture, driven by serve/server.py through the same line protocol as `strata --serve`.  OFF by default
-# (-DSTRATA_BUILD_SPLIT=ON), Linux + CUDA (sm_86) or Linux + HIP (-DSTRATA_ENABLE_HIP=ON, gfx1201: R9700, RX 9070), and nothing else
+# (-DSTRATA_BUILD_SPLIT=ON), CUDA on Linux or Windows (Scream-1070: one GeForce 10-series card, sm_61, via build.bat; the
+# production build is Linux sm_60) or Linux + HIP (-DSTRATA_ENABLE_HIP=ON, gfx1201: R9700, RX 9070), and nothing else
 # in the tree depends on it. The HIP build compiles the same sources as HIP (FNX_HIP=1): gfx12 WMMA for the expert prompt kernel
 # and the attention tiles (src/hip/mma.h, moe_mma.cuh), the driver's stream memory operations through hipStreamWrite/WaitValue32
 # (src/hip/cuda.h), the rest through the tree's hip_compat shim plus src/hip/fnx_hip.h.
@@ -13,7 +14,7 @@
 #   STRATA_SPLIT_CARDS   card counts to build, e.g. "2;3" (default "2": 3 and 4 cards have not been run with the host exchange)
 #   STRATA_SPLIT_ARCH    the one compute capability the kernels are built for (default: the first number in CMAKE_CUDA_ARCHITECTURES, else 86);
 #                        the engine refuses a card of any other architecture
-set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts strata-split is built for (2, 3, 4)")
+set(STRATA_SPLIT_CARDS "2" CACHE STRING "card counts strata-split is built for (1, 2, 3, 4; 1 is Scream-1070's single GeForce 10-series card)")
 set(STRATA_SPLIT_ARCH "" CACHE STRING "compute capability strata-split is built for (e.g. 86)")
 set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path job: 64 (default) or 128")
 
@@ -21,8 +22,8 @@ set(_fnx_hip OFF)
 if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT WIN32 AND NOT APPLE)
   set(_fnx_hip ON)
 endif()
-if(NOT _fnx_hip AND (NOT STRATA_ENABLE_CUDA OR WIN32 OR APPLE))
-  message(STATUS "STRATA_BUILD_SPLIT: needs a Linux CUDA or HIP build, skipped")
+if(NOT _fnx_hip AND (NOT STRATA_ENABLE_CUDA OR APPLE))
+  message(STATUS "STRATA_BUILD_SPLIT: needs a CUDA build (Linux or Windows, Scream-1070) or a Linux HIP build, skipped")
   return()
 endif()
 if(NOT STRATA_GGML_DIR OR NOT EXISTS "${STRATA_GGML_DIR}/ggml/src/ggml-cuda/vecdotq.cuh")
@@ -79,6 +80,19 @@ set(_sp_engine
 # the CPU expert path's decoders and pool (FNX_CPU_EXPERTS, src/p100_cpu.cuh): plain C++, the host compiler's (its AVX2 kernels are
 # target-attributed functions chosen at run time)
 list(APPEND _sp_engine ${_sp}/src/cpu_experts.cpp)
+# the Windows platform layer (src/win_compat.hpp's implementations: the files, mappings and hints the engine uses);
+# on POSIX the header is all inline and there is nothing to compile
+if(WIN32)
+  list(APPEND _sp_engine ${_sp}/src/win_compat.cpp)
+endif()
+# MSVC has no per-function target attribute (cpu_experts.cpp's AVX2 kernels are chosen at run time by cpu_simd()):
+# the file is compiled /arch:AVX2 whole, and cpu_exact_test.cpp's F16C conversion the same way. Every 10-series-era
+# x86-64 has AVX2; a machine without it runs the scalar steps (which the compiler may then have vectorized — see
+# docs/WINDOWS.md)
+if(MSVC)
+  set_source_files_properties(${_sp}/src/cpu_experts.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(${_sp}/tools/cpu_exact_test.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+endif()
 # the DFlash 2 drafter of Qwen4-35B-A3B (FNX_DFLASH2, src/dflash2.hpp): empty for the other models
 list(APPEND _sp_engine ${_sp}/src/dflash2.cu)
 if(_fnx_hip)
@@ -106,8 +120,8 @@ foreach(_p RANGE 0 8)
 endforeach()
 
 foreach(_n ${STRATA_SPLIT_CARDS})
-  if(NOT _n MATCHES "^[234]$")
-    message(FATAL_ERROR "STRATA_SPLIT_CARDS: 2, 3 or 4, not ${_n}")
+  if(NOT _n MATCHES "^[1234]$")
+    message(FATAL_ERROR "STRATA_SPLIT_CARDS: 1, 2, 3 or 4, not ${_n}")
   endif()
   set(_t strata-split-${_n})
   add_executable(${_t} ${_sp_engine} ${_sp_kparts})
@@ -129,6 +143,10 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35} FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
                              FNX_DIR="${_sp}")
   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+  if(MSVC)
+    # Scream-1070: nvcc's host compiler is cl.exe; /bigobj for the big translation units (the CUDA sources get it via -Xcompiler)
+    target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/bigobj>" "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler=/bigobj>")
+  endif()
   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
                         CXX_STANDARD 17)
   find_package(Threads REQUIRED)

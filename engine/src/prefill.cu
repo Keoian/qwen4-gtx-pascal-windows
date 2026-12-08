@@ -22,7 +22,18 @@
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(__has_include)
+#if __has_include(<cuda_profiler_api.h>)
 #include <cuda_profiler_api.h>
+#define FNX_HAVE_PROFILER_API 1
+#endif
+#endif
+#ifndef FNX_HAVE_PROFILER_API
+// Scream-1070: a portable CUDA toolkit can lack cuda_profiler_api.h; the engine's only uses are the two below
+// (the profiling window around a prompt read), and they are plain C exports of cudart
+extern "C" cudaError_t cudaProfilerStart(void);
+extern "C" cudaError_t cudaProfilerStop(void);
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -391,9 +402,11 @@ __global__ void k_pf_swiglu(const float* __restrict__ gu, int ffs, int C, __half
 // a receive slot per reduce hop, flags [2 sets][PF_RING_STEPS] set by the previous card's stream; n*: the next card's;
 // plan: this card's steps (pf_ring_plan.hpp)
 struct Engine::PfRing {
-    __half *send, *in[NCARD - 1][2], *ag[2];   // in, ag: host memory, written by the previous card
-    __half *din[NCARD - 1][2], *dag[2];        // this card's own copies in device memory (the add and the output read these)
-    __half *nin[NCARD - 1][2], *nag[2];
+    // one exchange slot even for a single card (NCARD - 1 would be a zero-sized array, which MSVC refuses; the
+    // slot goes unused: a card's plan has no hops when it is the only one)
+    __half *send, *in[NCARD > 1 ? NCARD - 1 : 1][2], *ag[2];   // in, ag: host memory, written by the previous card
+    __half *din[NCARD > 1 ? NCARD - 1 : 1][2], *dag[2];        // this card's own copies in device memory (the add and the output read these)
+    __half *nin[NCARD > 1 ? NCARD - 1 : 1][2], *nag[2];
     unsigned *flags, *nflags;
     __half* pag[NCARD][2];   // every card's gathered rows and flags (the direct gather writes to all of them)
     unsigned* pflags[NCARD];
@@ -816,7 +829,7 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* 
 // into base. Flags [set][0]: the rows are in; [set][1]: the receiver has them (the sender's next use of the set waits for that). Every
 // card makes the same calls in the same order (seq)
 void pf_gather(Engine::Pf& p, int g, float* base, int row_floats, int C, cudaStream_t s) {
-    static_assert(NCARD == 2, "pf_gather: two cards");
+#if NCARD == 2
     const unsigned seq = ++p.gseq;
     const int set = (int) (seq & 1u), own = (g + 1) % NCARD, oth = g;
     auto r0 = [&](int k) { return k * C / NCARD; };
@@ -832,6 +845,10 @@ void pf_gather(Engine::Pf& p, int g, float* base, int row_floats, int C, cudaStr
         ckc(cudaMemcpyAsync(base + (size_t) r0(oth) * row_floats, p.ghb[set], (size_t) rows(oth) * row_floats * sizeof(float), cudaMemcpyDefault, s),
             "gather in");
     cud(cuStreamWriteValue32(cs, (CUdeviceptr) (p.gnflags + set * 2 + 1), seq, 0), "gather read");
+#else
+    // one card (Scream-1070): every row of the chunk is this card's — there is nothing to gather
+    (void) p; (void) g; (void) base; (void) row_floats; (void) C; (void) s;
+#endif
 }
 
 // edge0_patch6.py: r [C][LAT_HW] (the other card's part of z) += this card's, z's rows at stride LAT_W; f16 values added in f32
@@ -851,7 +868,7 @@ __global__ void k_lat_zadd(const __half* __restrict__ z, __half* __restrict__ r,
 // of this card's groups into lrx (pf_lat_zadd adds this card's, a pass later). Every card makes the same calls in the same order (lseq), and
 // the exchange is the last thing a card queues in its pass: the other card's send must be queued before this card queues more
 void pf_lat_swap(Engine::Pf& p, int h, int C, bool zs, cudaStream_t s) {
-    static_assert(NCARD == 2, "pf_lat_swap: two cards");
+#if NCARD == 2
     if (!p.lrx || !p.lflags || !p.lnflags) throw std::runtime_error("FNX_LAT_SPLIT: the prompt path's latent exchange buffers");
     const unsigned seq = ++p.lseq;
     const int set = (int) (seq & 1u), own = h * LAT_HW, oth = (1 - h) * LAT_HW;   // lat16's columns: this card's groups, the other's
@@ -865,6 +882,10 @@ void pf_lat_swap(Engine::Pf& p, int h, int C, bool zs, cudaStream_t s) {
     else ckc(cudaMemcpy2DAsync(p.lat16 + oth, pitch, p.lhb[set], row, row, C, cudaMemcpyDefault, s), "latent in");
     cud(cuStreamWriteValue32(cs, (CUdeviceptr) (p.lnflags + set * 2 + 1), seq, 0), "latent read");
     ckc(cudaGetLastError(), "latent exchange");
+#else
+    // one card (Scream-1070): this card holds every column — there is no latent exchange (and FNX_LAT_SPLIT stays off)
+    (void) p; (void) h; (void) C; (void) zs; (void) s;
+#endif
 }
 // edge0_patch6.py: lrx (the other card's part of z for this card's groups) += this card's: the U half's input. In the pass after the
 // exchange's (a kernel's first launch may wait for the whole context, so nothing is queued behind an exchange's wait in its pass)
@@ -1609,13 +1630,14 @@ void Engine::d2_pf_finish() {
     d2.pf_from = -1;
     if (from < 0 || n <= 0) return;
     for (CardBuf* b : cb_) ckc(cudaSetDevice(b->dev), "set"), ckc(cudaStreamSynchronize(b->st), "dflash2: prompt sync");
-    // what a card did not sum itself comes from the other one
-    static_assert(NCARD == 2, "d2_pf_finish: two cards");
+    // what a card did not sum itself comes from the other one (one card: "the other" is itself, so a row the
+    // tap did not see stays missing and the drafter starts after the prompt, as it must)
+    static_assert(NCARD == 1 || NCARD == 2, "d2_pf_finish: one or two cards");
     bool whole = true;
     for (int c = 0; c < NCARD && whole; ++c) {
         std::vector<char> have((size_t) n, 0), oth((size_t) n, 0);
         for (const auto& r : d2.pf_have[c]) std::fill(have.begin() + r.first, have.begin() + r.second, 1);
-        for (const auto& r : d2.pf_have[1 - c]) std::fill(oth.begin() + r.first, oth.begin() + r.second, 1);
+        for (const auto& r : d2.pf_have[NCARD == 2 ? 1 - c : c]) std::fill(oth.begin() + r.first, oth.begin() + r.second, 1);
         for (int i = 0; i < n && whole;) {
             if (have[(size_t) i]) { ++i; continue; }
             int e = i;

@@ -2,6 +2,7 @@
 #include "card_check.hpp"
 #include "env.hpp"
 #include "rope_gguf.hpp"
+#include "win_compat.hpp"
 
 #include "store.hpp"
 #include "tensor_convert.hpp"
@@ -11,12 +12,6 @@
 #endif
 
 #include <cuda_runtime.h>
-
-#include <sys/mman.h>
-#include <sys/stat.h>
-
-#include <fcntl.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -31,8 +26,6 @@
 #include <stdexcept>
 #include <thread>
 #include <atomic>
-#include <malloc.h>
-#include <sys/syscall.h>
 #include <map>
 #include <mutex>
 
@@ -94,7 +87,9 @@ size_t g_numa_bound[2], g_numa_pref[2];   // per card: bytes allocated under MPO
 // (dmesg: "DMAR: ... PTE Write access is not set") and the first window ends in a ring timeout that names nothing.
 // Each card's IOMMU group must be identity (boot with iommu=pt); a card whose iommu_group link is absent has no IOMMU
 // in the way. Only absent: a link that cannot be read or points nowhere (iommu_groups hidden from this process) is
-// refused, as a translated domain behind it would look the same
+// refused, as a translated domain behind it would look the same. Linux only, and the split build's FNX_HOSTRING=1
+// (no card writes into another) does not call it at all; Windows has no sysfs to read it from
+#ifndef _WIN32
 void require_identity_iommu(int dev, const std::string& dir) {
     if (access(dir.c_str(), F_OK) != 0)
         throw std::runtime_error("card " + std::to_string(dev) + ": no " + dir + " to read its IOMMU group from");
@@ -117,6 +112,7 @@ void require_identity_iommu(int dev, const std::string& dir) {
         throw std::runtime_error("card " + std::to_string(dev) + " is in an IOMMU group of type '" + t + "' (" + path +
                                  "): the ring's writes between cards need identity domains; boot with iommu=pt");
 }
+#endif
 // the card's BAR1 from sysfs, held to its memory (require_bar1_covers)
 void check_bar1(int dev, const std::string& bdf, const std::string& dir, const cudaDeviceProp& prop) {
     const std::string path = dir + "/resource";
@@ -247,11 +243,11 @@ void lock_in_ram(const Gguf& g, const Tensor& t) {
     if (t.shard < 0) return;   // converted at load: its bytes are in RAM already, and a second copy only takes room
     constexpr int WORKERS = 16;
     constexpr size_t STEP = size_t(64) << 20;
-    void* m = mmap(nullptr, t.nbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (m == MAP_FAILED) throw std::runtime_error("fnx: RAM for " + t.name + ": " + std::strerror(errno));
-    madvise(m, t.nbytes, MADV_NOHUGEPAGE);   // loaded last, into RAM the pinned experts have fragmented: huge pages took 309 s of compaction instead of 55 s
+    void* m = fnx_alloc_anon(t.nbytes);
+    if (!m) throw std::runtime_error("fnx: RAM for " + t.name + ": " + std::strerror(errno));
+    fnx_madvise_nohugepage(m, t.nbytes);   // loaded last, into RAM the pinned experts have fragmented: huge pages took 309 s of compaction instead of 55 s
     // the file's pages go as soon as they are copied: the copy and its page cache together filled RAM, and reclaim then sent the new copy to swap until swap was full
-    const int fd = ::open(g.shard_path(t.shard).c_str(), O_RDONLY);
+    const fnx_file fd = fnx_open(g.shard_path(t.shard));
     const bool at_offset = g.shard_base(t.shard) + t.offset == t.data;
     std::atomic<size_t> next{0};
     std::vector<std::thread> th;
@@ -263,13 +259,13 @@ void lock_in_ram(const Gguf& g, const Tensor& t) {
                 std::memcpy((char*) m + lo, t.data + lo, n);
                 const uintptr_t a0 = ((uintptr_t) t.data + lo + PG - 1) / PG * PG, e0 = ((uintptr_t) t.data + lo + n) / PG * PG;
                 if (e0 <= a0) continue;
-                madvise((void*) a0, e0 - a0, MADV_DONTNEED);
-                if (fd >= 0 && at_offset && !env_flag("FNX_KEEP_PAGE_CACHE"))
-                    posix_fadvise(fd, (off_t) (t.offset + (a0 - (uintptr_t) t.data)), (off_t) (e0 - a0), POSIX_FADV_DONTNEED);
+                fnx_madvise_dontneed((void*) a0, e0 - a0);
+                if (fnx_file_ok(fd) && at_offset && !env_flag("FNX_KEEP_PAGE_CACHE"))
+                    fnx_fadvise_dontneed(fd, t.offset + (a0 - (uintptr_t) t.data), e0 - a0);
             }
         });
     for (auto& x : th) x.join();
-    if (fd >= 0) ::close(fd);
+    fnx_close(fd);
     const_cast<Tensor&>(t).data = (const uint8_t*) m;
     std::fprintf(stderr, "fnx: %s (%zu MiB) copied into RAM\n", t.name.c_str(), (size_t) (t.nbytes >> 20));
 }
@@ -349,7 +345,8 @@ struct Up {
         // FNX_CPU_EXPERTS=1 (p100_cpu.cuh) turns it on unless FNX_NUMA_EXPERTS=0 is set: that socket's pool computes from these copies,
         // and reads them twice as fast from its own node (2 x Xeon E5-2696 v3: 374 us a list against 691)
         static const bool numa = env_int("FNX_NUMA_EXPERTS", env_int("FNX_CPU_EXPERTS", 0) != 0 ? 1 : 0) != 0;
-        const int node = numa && !store ? card_numa_node(c.dev) : -1;
+        const int node = numa && !store ? card_numa_node(c.dev) : -1;   // -1 on Windows: no sysfs, one node
+#ifndef _WIN32
         if (node >= 0 && node < 64) {
             const unsigned long mask = 1ul << node;
             const bool bind = numa_node_room(node) > bytes + ((size_t) 4 << 30);
@@ -359,6 +356,10 @@ struct Up {
         }
         const cudaError_t err = store ? (hp = store->host(c.dev, bytes), cudaSuccess) : cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
         if (node >= 0 && node < 64) syscall(SYS_set_mempolicy, 0 /* MPOL_DEFAULT */, nullptr, 0);
+#else
+        (void) node;
+        const cudaError_t err = store ? (hp = store->host(c.dev, bytes), cudaSuccess) : cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
+#endif
         if (err != cudaSuccess)
             throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB of page-locked host memory for experts: " +
                                      cudaGetErrorString(err));
@@ -1198,18 +1199,18 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
 // Strata's runtime files: dense.txt lines "name kind rows cols offset bytes" into dense.bin (kind q8_0 | bf16 | f32)
 struct MtpFiles {
     std::map<std::string, Tensor> t;
-    void* base = nullptr;
-    size_t size = 0;
+    fnx_map map;
     std::vector<uint8_t> gate_b, up_b, down_b;   // the experts' blocks: [512][640][2560], [512][640][2560], [512][2560][640]
     uint32_t etype = T_Q4_0;
     Tensor gate, up, down;
     explicit MtpFiles(const std::string& dir) {
-        const int fd = ::open((dir + "/dense.bin").c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("mtp: cannot open " + dir + "/dense.bin");
-        size = (size_t) lseek(fd, 0, SEEK_END);
-        base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-        ::close(fd);
-        if (base == MAP_FAILED) throw std::runtime_error("mtp: cannot map dense.bin");
+        const fnx_file fd = fnx_open(dir + "/dense.bin");
+        if (!fnx_file_ok(fd)) throw std::runtime_error("mtp: cannot open " + dir + "/dense.bin");
+        fnx_stat stb;
+        if (!fnx_fstat(fd, stb)) throw std::runtime_error("mtp: cannot stat " + dir + "/dense.bin");
+        map.size = (size_t) stb.size;
+        if (!fnx_map_file(fd, map.size, map)) throw std::runtime_error("mtp: cannot map dense.bin");
+        fnx_close(fd);
         std::ifstream idx(dir + "/dense.txt");
         if (!idx) throw std::runtime_error("mtp: cannot open " + dir + "/dense.txt");
         std::string line;
@@ -1227,9 +1228,9 @@ struct MtpFiles {
             x.ne[0] = cols;
             x.ne[1] = rows;
             x.n_dims = 2;
-            x.data = (const uint8_t*) base + off;
+            x.data = (const uint8_t*) map.base + off;
             x.nbytes = bytes;
-            if (off + bytes > size || x.row_bytes() * rows != bytes) throw std::runtime_error("mtp: dense.txt: " + name + " does not fit");
+            if (off + bytes > map.size || x.row_bytes() * rows != bytes) throw std::runtime_error("mtp: dense.txt: " + name + " does not fit");
             t[name] = x;
         }
         // FNX_MTP_EXPERTS: q2_0 is Strata's experts.bin (unpacked to Q4_0 blocks), q4_0 is tools/mtp_experts.py's
@@ -1243,7 +1244,7 @@ struct MtpFiles {
         std::fprintf(stderr, "fnx: draft layer experts %s\n", ex.c_str());
         views();
     }
-    ~MtpFiles() { if (base) munmap(base, size); }
+    ~MtpFiles() { fnx_unmap(map); }
     const Tensor& operator[](const std::string& n) const {
         const auto it = t.find(n);
         if (it == t.end()) throw std::runtime_error("mtp: " + n + " is missing");
@@ -1516,18 +1517,18 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     {
         std::FILE* f = std::fopen(vocab_file.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + vocab_file);
-        struct stat stb{};
-        if (fstat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
+        fnx_stat stb;
+        if (!fnx_fstat_file(f, stb) || stb.size % 4 != 0) {
             std::fclose(f);
-            throw std::runtime_error("mtp: " + vocab_file + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
+            throw std::runtime_error("mtp: " + vocab_file + " is not whole int32 token ids (" + std::to_string((long long) stb.size) + " bytes)");
         }
         int32_t id;
         while (std::fread(&id, 4, 1, f) == 1) vocab.push_back(id);
         const bool io_bad = std::ferror(f) != 0;
         std::fclose(f);
-        if (io_bad || vocab.size() * 4 != (size_t) stb.st_size)
+        if (io_bad || vocab.size() * 4 != (size_t) stb.size)
             throw std::runtime_error("mtp: " + vocab_file + " stopped at " + std::to_string(vocab.size() * 4) +
-                                     " of its " + std::to_string((long long) stb.st_size) + " bytes");
+                                     " of its " + std::to_string((long long) stb.size) + " bytes");
         if (vocab.empty()) throw std::runtime_error("mtp: " + vocab_file + " is empty");
         for (int id2 : vocab)
             if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vocab_file + " holds a token outside the vocabulary");
@@ -1564,18 +1565,18 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
         const std::string vf = vocab_file.empty() ? dir + "/draft_vocab.bin" : vocab_file;
         std::FILE* f = std::fopen(vf.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + vf);
-        struct stat stb{};
-        if (fstat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
+        fnx_stat stb;
+        if (!fnx_fstat_file(f, stb) || stb.size % 4 != 0) {
             std::fclose(f);
-            throw std::runtime_error("mtp: " + vf + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
+            throw std::runtime_error("mtp: " + vf + " is not whole int32 token ids (" + std::to_string((long long) stb.size) + " bytes)");
         }
         int32_t id;
         while (std::fread(&id, 4, 1, f) == 1) vocab.push_back(id);
         const bool io_bad = std::ferror(f) != 0;
         std::fclose(f);
-        if (io_bad || vocab.size() * 4 != (size_t) stb.st_size)
+        if (io_bad || vocab.size() * 4 != (size_t) stb.size)
             throw std::runtime_error("mtp: " + vf + " stopped at " + std::to_string(vocab.size() * 4) +
-                                     " of its " + std::to_string((long long) stb.st_size) + " bytes");
+                                     " of its " + std::to_string((long long) stb.size) + " bytes");
         if (vocab.empty()) throw std::runtime_error("mtp: " + vf + " is empty");
         for (int id2 : vocab)
             if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vf + " holds a token outside the vocabulary");
@@ -2029,10 +2030,10 @@ void model_loaded(Model& m) {
         const Tensor& t = kv.second;
         if (t.shard >= 0 || !t.data || &t == m.tok_embd || &t == m.ple_table) continue;
         const uintptr_t a0 = ((uintptr_t) t.data + PG - 1) / PG * PG, e0 = ((uintptr_t) t.data + t.nbytes) / PG * PG;
-        if (e0 > a0 && madvise((void*) a0, e0 - a0, MADV_DONTNEED) == 0) freed += e0 - a0;
+        if (e0 > a0 && fnx_madvise_dontneed((void*) a0, e0 - a0) == 0) freed += e0 - a0;
         const_cast<Tensor&>(t).data = nullptr;   // a reader past this point stops at once, it does not read zeros
     }
-    malloc_trim(0);
+    fnx_heap_trim();
     // FNX_PLE_RAM=0 (64 GB of RAM; the M40 port's): the PLE table (26.8 GiB) stays in the file, read through the page cache as Strata's
     // own engine does: random access (no read-around of 128 KiB a fault), and its file's cached pages are kept
     const bool ple_ram = env_int("FNX_PLE_RAM", 1) != 0;
@@ -2050,19 +2051,19 @@ void model_loaded(Model& m) {
             // the table's own pages stay mapped and cached; only what the load touched around it is dropped
             const uintptr_t base = (uintptr_t) m.g.shard_base(s), end = base + m.g.shard_size(s),
                             a0 = (uintptr_t) m.ple_table->data / PG * PG, e0 = ((uintptr_t) m.ple_table->data + m.ple_table->nbytes + PG - 1) / PG * PG;
-            if (a0 > base) madvise((void*) base, a0 - base, MADV_DONTNEED);
-            if (end > e0) madvise((void*) e0, end - e0, MADV_DONTNEED);
-            madvise((void*) a0, e0 - a0, MADV_RANDOM);
+            if (a0 > base) fnx_madvise_dontneed((void*) base, a0 - base);
+            if (end > e0) fnx_madvise_dontneed((void*) e0, end - e0);
+            fnx_madvise_random((void*) a0, e0 - a0);
             continue;
         }
-        madvise((void*) m.g.shard_base(s), m.g.shard_size(s), MADV_DONTNEED);
+        fnx_madvise_dontneed((void*) m.g.shard_base(s), m.g.shard_size(s));
         // FNX_KEEP_PAGE_CACHE=1: the files' pages stay in the page cache (a box with RAM to spare whose model sits on a slow disk
         // loads again in seconds; the kernel still takes them back when something needs the room)
         static const bool keep_cache = env_flag("FNX_KEEP_PAGE_CACHE");
-        const int fd = keep_cache ? -1 : ::open(m.g.shard_path(s).c_str(), O_RDONLY);
-        if (fd >= 0) {
-            posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-            ::close(fd);
+        const fnx_file fd = keep_cache ? fnx_file_bad() : fnx_open(m.g.shard_path(s));
+        if (fnx_file_ok(fd)) {
+            fnx_fadvise_dontneed(fd, 0, 0);
+            fnx_close(fd);
         }
     }
     if (!ple_ram)
@@ -2074,18 +2075,18 @@ void model_loaded(Model& m) {
         const std::string path = m.g.shard_path(ple_shard);
         const uint64_t off = (uint64_t) ((uintptr_t) m.ple_table->data - (uintptr_t) m.g.shard_base(ple_shard)), len = m.ple_table->nbytes;
         std::thread([path, off, len] {
-            syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS: this thread */, 0, 3 << 13 /* IOPRIO_CLASS_IDLE */);
-            const int fd = ::open(path.c_str(), O_RDONLY);
-            if (fd < 0) return;
+            fnx_ioprio_idle();
+            const fnx_file fd = fnx_open(path);
+            if (!fnx_file_ok(fd)) return;
             std::vector<char> buf((size_t) 16 << 20);
             const auto t0 = std::chrono::steady_clock::now();
             uint64_t done = 0;
             while (done < len) {
-                const ssize_t r = ::pread(fd, buf.data(), (size_t) std::min<uint64_t>(buf.size(), len - done), (off_t) (off + done));
+                const ssize_t r = fnx_pread(fd, buf.data(), (size_t) std::min<uint64_t>(buf.size(), len - done), off + done);
                 if (r <= 0) break;
                 done += (uint64_t) r;
             }
-            ::close(fd);
+            fnx_close(fd);
             std::fprintf(stderr, "fnx: FNX_PLE_WARM: %.1f GB of %s read in %.0f s\n", done / 1e9, path.c_str(),
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         }).detach();
@@ -2102,7 +2103,7 @@ void model_loaded(Model& m) {
     for (const Tensor* t : {m.tok_embd, ple_ram ? m.ple_table : nullptr}) {
         if (!t || !t->data) continue;
         for (int i = 0; i < 4; ++i)
-            th.emplace_back([t, i] {
+            th.emplace_back([t, i, PG] {
                 unsigned char sink = 0;
                 const size_t part = t->nbytes / 4 + 1, lo = (size_t) i * part, hi = std::min(t->nbytes, lo + part);
                 for (size_t k = lo; k < hi; k += PG) sink += *(const volatile unsigned char*) (t->data + k);

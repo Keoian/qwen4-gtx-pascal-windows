@@ -4,9 +4,22 @@
 #include "p100_over.hpp"
 
 #include <cuda_runtime.h>
+#if defined(__has_include)
+#if __has_include(<cuda_profiler_api.h>)
 #include <cuda_profiler_api.h>
+#define FNX_HAVE_PROFILER_API 1
+#endif
+#endif
+#ifndef FNX_HAVE_PROFILER_API
+// Scream-1070: a portable CUDA toolkit can lack cuda_profiler_api.h; the engine's only uses are the two below
+// (the FNX_NVW profiling window), and they are plain C exports of cudart
+extern "C" cudaError_t cudaProfilerStart(void);
+extern "C" cudaError_t cudaProfilerStop(void);
+#endif
 
-#include <sched.h>
+#if !defined(_WIN32)
+#include <sched.h>   // pin_to_card's affinity (Windows: the card threads are not pinned)
+#endif
 
 #include <array>
 #include <atomic>
@@ -74,6 +87,14 @@ void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>&
 }
 
 long host_available_mib() {
+#ifdef _WIN32
+    // no /proc/meminfo: the physical memory the system says it has free (MemAvailable on Linux counts the
+    // reclaimable cache too, so this reads lower — it only feeds an out-of-memory error's hint)
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return -1;
+    return (long) (ms.ullAvailPhys >> 20);
+#else
     std::FILE* f = std::fopen("/proc/meminfo", "r");
     if (!f) return -1;
     char line[256];
@@ -82,10 +103,16 @@ long host_available_mib() {
         if (std::sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
     std::fclose(f);
     return kb < 0 ? -1 : kb / 1024;
+#endif
 }
 
-// this thread on the CPU the card hangs from (each P100 of the DL380 has its own)
+// this thread on the CPU the card hangs from (each P100 of the DL380 has its own). Windows: no sysfs local_cpulist
+// and no affinity to set here — the thread runs wherever the scheduler puts it
 void pin_to_card(int dev) {
+#ifdef _WIN32
+    (void) dev;
+    return;
+#else
     char id[64] = {};
     if (cudaDeviceGetPCIBusId(id, sizeof id, dev) != cudaSuccess) {
         cudaGetLastError();
@@ -115,6 +142,7 @@ void pin_to_card(int dev) {
         if (*p == ',') ++p;
     }
     if (CPU_COUNT(&set) > 0) sched_setaffinity(0, sizeof set, &set);
+#endif
 }
 
 struct CardPool {
@@ -557,7 +585,7 @@ size_t Engine::SeqState::total() const {
 }
 
 Engine::SeqState::~SeqState() {
-    for (void* p : host) std::free(p);
+    for (void* p : host) fnx_aligned_free(p);
 }
 
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
@@ -662,10 +690,11 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
-        s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
-        if (!s->host[c])
+        char* hp = nullptr;
+        if (fnx_memalign((void**) &hp, 4096, (n + 4095) / 4096 * 4096))
             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
                                      " MiB available)");
+        s->host[c] = hp;
         s->bytes[c] = n;
     }
     each_card_thread(NCARD, [&](int c) {

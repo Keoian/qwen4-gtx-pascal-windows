@@ -6,6 +6,7 @@
 //   cpu_experts_test bench M NTOK THREADS NODE REPS [GU_TYPE DN_TYPE]
 //                                         M experts' halves of random blocks on NUMA node NODE, NTOK tokens each: ms a run, GB/s read
 #include "cpu_experts.hpp"
+#include "win_compat.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -16,10 +17,6 @@
 #include <thread>
 #include <string>
 #include <vector>
-
-#include <sys/mman.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 
 using namespace fnx::cpux;
 
@@ -194,10 +191,14 @@ int bench(int argc, char** argv) {
     const size_t gb = row_bytes(w.gu_type, w.N) * 2 * w.ffs, db = row_bytes(w.dn_type, w.ffs) * w.N, per = gb + db;
     if (node >= 0) {   // this thread's pages on the node (MPOL_BIND), as FNX_NUMA_EXPERTS places a card's host copies
         const unsigned long mask = 1ul << node;
+#ifndef _WIN32
         if (syscall(SYS_set_mempolicy, 2, &mask, 8 * sizeof mask) != 0) std::perror("set_mempolicy");
+#else
+        (void) mask;   // Windows: one node, no mempolicy — the bench measures the pages wherever they land
+#endif
     }
-    uint8_t* mem = (uint8_t*) mmap(nullptr, per * POOL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) { std::perror("mmap"); return 2; }
+    uint8_t* mem = (uint8_t*) fnx_alloc_anon(per * POOL);
+    if (!mem) { std::perror("alloc"); return 2; }
     {   // one random expert, copied POOL times with its scales kept sane
         std::vector<uint8_t> one(per);
         for (int r = 0; r < 2 * w.ffs; ++r) fill_row(w.gu_type, w.N, one.data() + (size_t) r * row_bytes(w.gu_type, w.N));

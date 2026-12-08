@@ -29,13 +29,19 @@
 #include <cinttypes>
 #include <climits>
 #include <cuda_runtime.h>
+#if defined(_WIN32)
+#include <windows.h>   // Scream-1070: GetModuleFileName for the run's identity record (no dladdr here; the
+                       // binary's file is locked while it runs, so there is no "replaced on disk" case either)
+#else
 #include <dlfcn.h>
-#include <sys/stat.h>
 #include <unistd.h>
+#endif
+#include <sys/stat.h>
 #include <iterator>
 #include <stdexcept>
 
 #include "../src/engine.hpp"
+#include "../src/win_compat.hpp"   // fnx_setenv / fnx_unsetenv (FNX_IMAGES for picture runs)
 #include "batch_check.hpp"
 #include "ref_tokens.hpp"
 #include "../src/env.hpp"
@@ -356,13 +362,27 @@ static std::string breach(const std::string& prompt, const LgrCmp& c) {
 // one), the source tree's revision, and the FNX_ settings. A base is only compared against runs of the same model
 // file; the rest is shown so a difference can be traced to its build.
 static std::string file_line(const std::string& path) {
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(path.c_str(), &st) != 0) return path + " (cannot stat)";
+    char buf[96];
+    std::snprintf(buf, sizeof buf, " %lld bytes, modified %lld", (long long) st.st_size, (long long) st.st_mtime);
+    return path + buf;
+#else
     struct stat st;
     if (stat(path.c_str(), &st) != 0) return path + " (cannot stat)";
     char buf[96];
     std::snprintf(buf, sizeof buf, " %lld bytes, modified %lld", (long long) st.st_size, (long long) st.st_mtime);
     return path + buf;
+#endif
 }
 static std::string loaded_code() {
+#ifdef _WIN32
+    char buf[MAX_PATH + 1];
+    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (!n) return "unknown (GetModuleFileName failed)";
+    return file_line(buf);
+#else
     Dl_info di;
     if (!dladdr((void*) &file_line, &di) || !di.dli_fname) return "unknown (dladdr failed)";
     char real[PATH_MAX];
@@ -382,6 +402,7 @@ static std::string loaded_code() {
         return same ? file_line(path) : path + " (inode " + std::to_string(ino) + ", replaced on disk since it was loaded)";
     }
     return file_line(path);
+#endif
 }
 // what the logits depend on besides the model and the code's sums: the card count it was built for, decode's ring and
 // rope scaling (named only when on, so an unscaled build's line is the one its bases recorded)
@@ -397,8 +418,12 @@ static std::string build_line(int ncard, bool f32, double rope_scale = 0.0) {
 }
 static std::string run_identity(const char* model) {
     std::string id;
+#ifdef _WIN32
+    id += "model " + file_line(model) + "\n";   // the config's path is already the file's
+#else
     char real[PATH_MAX];
     id += "model " + file_line(realpath(model, real) ? real : model) + "\n";
+#endif
     id += "code " + loaded_code() + "\n";
     std::string rev;
     if (std::FILE* p = popen("git -C '" FNX_DIR "' describe --always --dirty --abbrev=12 2>&1", "r")) {
@@ -878,12 +903,12 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         auto logits = [&](int T, const std::string& out) {
             fnx::Engine e(m, env_ctx(n_prompt + 1024), 1);
 #if FNX_27B
-            if (pic) setenv("FNX_IMAGES", (pic_stem + ".sve").c_str(), 1);
+            if (pic) fnx::fnx_setenv("FNX_IMAGES", (pic_stem + ".sve").c_str(), 1);
 #else
-            if (pic) setenv("FNX_IMAGES", "ref/img/sphinx.sve", 1);
+            if (pic) fnx::fnx_setenv("FNX_IMAGES", "ref/img/sphinx.sve", 1);
 #endif
             const int r = run_logits(m, e, prompt.c_str(), llama_s.c_str(), T, out.c_str(), true);
-            if (pic) unsetenv("FNX_IMAGES");
+            if (pic) fnx::fnx_unsetenv("FNX_IMAGES");
             return r;
         };
         const std::string out = dir + "/" + stem + "-" + out_name + tag + ".lgr", base = dir + "/" + stem + "-base" + tag + ".lgr";

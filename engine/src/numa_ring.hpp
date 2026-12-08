@@ -6,7 +6,37 @@
 // that writes its receive slots). The allocation runs on the node's CPUs with MPOL_PREFERRED (a full node falls back to the other),
 // both put back after it; a machine with one node gets the pages it got before. On our server 1 gave nothing measurable for
 // UD-Q4_K_XL (29-30 Nov: a read that rose with it rose as much without it, from the page cache), so it stays off
+//
+// Windows (Scream-1070): a desktop has one node and no sysfs, so the whole feature stubs itself off — FNX_NUMA_RING
+// stays 0, the node of a card and of a page is -1, and RingNumaScope does nothing (win_compat.hpp's header comment).
 #pragma once
+
+#if defined(_WIN32)
+
+#include <cuda_runtime.h>
+
+namespace fnx {
+
+inline int ring_numa_mode() { return 0; }
+
+inline int& ring_numa_node() {
+    thread_local int n = -1;
+    return n;
+}
+
+inline int dev_numa_node(int) { return -1; }
+
+inline void ring_numa_for(int, int) {}
+
+struct RingNumaScope {
+    RingNumaScope() {}
+};
+
+inline int page_numa_node(const void*) { return -1; }
+
+}  // namespace fnx
+
+#else  // ---------------------------------------------------------------- Linux: the NUMA placement as it is
 
 #include <sched.h>
 #include <sys/syscall.h>
@@ -108,3 +138,5 @@ inline int page_numa_node(const void* p) {
 }
 
 }  // namespace fnx
+
+#endif  // _WIN32

@@ -18,6 +18,8 @@
 #include <thread>
 #include <vector>
 
+#include "win_compat.hpp"   // the files and mappings below: fnx_open / fnx_map on Windows, the POSIX calls on Linux
+
 namespace fnx {
 
 enum GgmlType : uint32_t {
@@ -71,11 +73,11 @@ public:
     int converted() const { return converted_; }
     bool latent() const { return latent_; }   // FNX_LATENT (edge0_patch.py): Edge0's latent experts beside its skeleton GGUF   // tensors re-quantized at load (0 for every file the engine reads as it is)
     const std::string& shard_path(int s) const { return maps_[(size_t) s].path; }
-    size_t shard_size(int s) const { return maps_[(size_t) s].size; }
-    const uint8_t* shard_base(int s) const { return (const uint8_t*) maps_[(size_t) s].base; }
+    size_t shard_size(int s) const { return maps_[(size_t) s].m.size; }
+    const uint8_t* shard_base(int s) const { return (const uint8_t*) maps_[(size_t) s].m.base; }
 
 private:
-    struct Map { void* base = nullptr; size_t size = 0; int fd = -1; std::string path; };
+    struct Map { fnx_map m; fnx_file fd = fnx_file_bad(); std::string path; };
     std::vector<Map> maps_;
     std::map<std::string, Tensor> tensors_;
     std::map<std::string, int64_t> ints_;
@@ -139,7 +141,7 @@ private:
     };
     const Gguf& g_;
     std::vector<G> groups_;
-    std::vector<int> direct_fd_, plain_fd_;
+    std::vector<fnx_file> direct_fd_, plain_fd_;
     std::vector<uint8_t*> free_;   // buffers given back, for the next groups
     size_t buf_bytes_ = 0;
     int consumers_, ahead_, held_ = 0;

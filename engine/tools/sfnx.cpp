@@ -18,7 +18,9 @@
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
 // read at the next chunk (YIELDED <slot> <read>). STOP, BSTOP and BYIELD act on the requests whose lines came before
 // them (sfnx_input.hpp).
-#include <sys/resource.h>
+#if !defined(_WIN32)
+#include <sys/resource.h>   // the round line's major-fault count (Windows: no per-process equivalent, prints 0)
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -43,6 +45,7 @@
 #include <vector>
 
 #include "../src/batch.hpp"
+#include "../src/win_compat.hpp"   // fnx_setenv (--rope-scale, --vram-elastic, --vram-segment-mib)
 #include "../src/dflash2.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
@@ -96,19 +99,19 @@ Args parse_args(int argc, char** argv) {
             const std::string s = val();
             if (const char* e = std::getenv("FNX_ROPE_SCALE"); e && s != e)
                 throw std::runtime_error("--rope-scale " + s + " and FNX_ROPE_SCALE=" + e + " disagree");
-            ::setenv("FNX_ROPE_SCALE", s.c_str(), 1);
+            fnx::fnx_setenv("FNX_ROPE_SCALE", s.c_str(), 1);
         }
         else if (k == "--vision") a.vision = true;
         else if (k == "--vram-elastic") {   // Strata's server adds it for "vram_elastic": true; the engine reads FNX_VRAM_ELASTIC
             if (const char* e = std::getenv("FNX_VRAM_ELASTIC"); e && std::strcmp(e, "1"))
                 throw std::runtime_error(std::string("--vram-elastic and FNX_VRAM_ELASTIC=") + e + " disagree");
-            ::setenv("FNX_VRAM_ELASTIC", "1", 1);
+            fnx::fnx_setenv("FNX_VRAM_ELASTIC", "1", 1);
         }
         else if (k == "--vram-segment-mib") {   // Strata's server adds it for "vram_segment_mib": the chunk size (FNX_VRAM_CHUNK_MIB)
             const std::string v = val();
             if (const char* e = std::getenv("FNX_VRAM_CHUNK_MIB"); e && v != e)
                 throw std::runtime_error("--vram-segment-mib " + v + " and FNX_VRAM_CHUNK_MIB=" + e + " disagree");
-            ::setenv("FNX_VRAM_CHUNK_MIB", v.c_str(), 1);
+            fnx::fnx_setenv("FNX_VRAM_CHUNK_MIB", v.c_str(), 1);
         }
         else throw std::runtime_error("unknown argument " + k);
     }
@@ -896,13 +899,17 @@ struct Server {
                      st.decode_ms / std::max(1, st.rounds));
         {
             const double r = std::max(1, st.rounds);
+            double majflt = 0;
+#ifndef _WIN32
             struct rusage ru {};
             getrusage(RUSAGE_SELF, &ru);
             static long flt0 = 0;
+            majflt = (double) (ru.ru_majflt - flt0) / r;
+            flt0 = ru.ru_majflt;
+#endif
             std::fprintf(stderr, "sfnx: a round: verify %.1f ms (gpu %.1f, embed %.1f, launch %.1f), draft %.1f ms (gpu %.1f, %.2f calls), commit %.1f ms, the rest %.1f ms; major faults %.1f\n",
                          st.verify_ms / r, st.verify_gpu_ms / r, st.embed_ms / r, st.launch_ms / r, st.draft_ms / r, st.draft_gpu_ms / r, st.draft_calls / r, st.commit_ms / r,
-                         (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / r, (double) (ru.ru_majflt - flt0) / r);
-            flt0 = ru.ru_majflt;
+                         (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / r, majflt);
         }
         // FNX_PREFETCH_PROBE: how well the next layer's router guesses its picks from this layer's rows, the run so far
         if (const std::vector<unsigned long long> pc = e.probe_counts(); !pc.empty() && pc[3] > 0 && pc[0] > 0)

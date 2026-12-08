@@ -2,6 +2,14 @@
 #pragma once
 #include <cuda_runtime.h>
 
+// Scream-1070 (sm_61, GeForce 10-series): the card HAS the four-way signed byte dot product as an instruction
+// (__dp4a from sm_61 on), so the two named forms below delegate to the intrinsic — one instruction a sum, the
+// compiler's own scheduling — and __dp4a is left alone. sm_60 (Tesla P100) has neither and keeps the emulations
+// below, bit-exact as measured (1.07e9 cases, 0 mismatches).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#define FNX_DP4A_NATIVE 1
+#endif
+
 // the four-way signed byte dot product, instruction from sm_61 on, in two forms that give the same sums:
 //   fnx_dp4a_vmad: vmad with byte selectors, 4 instructions (the C form took about 12 and 4 more per sum).
 //                  "+&r": the accumulator never shares a register with a, b (Strata PR #4274: with "+r" a forced alias gave wrong sums);
@@ -13,7 +21,7 @@
 //                  (split68: all kernels on it, fresh writing -1.9 %), one that stays on its step faster (dense, 8 and 12 rows of
 //                  window, 4 rows a warp: -18 and -14 %).
 // __dp4a is the vmad form; the kernels that gain from the other name it themselves (FNX_DP4A_FORMS: both exist; dense.cuh, hc.cuh).
-// -DFNX_DP4A_XMAD: __dp4a is the xmad form (split68's build).
+// -DFNX_DP4A_XMAD: __dp4a is the xmad form (split68's build). On sm_61+ both forms are the native instruction instead.
 #define FNX_DP4A_FORMS 1
 __device__ __forceinline__ int fnx_dp4a_c(int a, int b, int c) {
     return c + (int) (signed char) a * (int) (signed char) b +
@@ -22,17 +30,24 @@ __device__ __forceinline__ int fnx_dp4a_c(int a, int b, int c) {
 }
 __device__ __forceinline__ int fnx_dp4a_vmad(int a, int b, int c) {
 #if defined(__CUDA_ARCH__)
+#if defined(FNX_DP4A_NATIVE)
+    return __dp4a(a, b, c);   // the intrinsic: this body is parsed before any #define of __dp4a below
+#else
     asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;" : "+&r"(c) : "r"(a), "r"(b));
     asm("vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;" : "+&r"(c) : "r"(a), "r"(b));
     asm("vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;" : "+&r"(c) : "r"(a), "r"(b));
     asm("vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;" : "+&r"(c) : "r"(a), "r"(b));
     return c;
+#endif
 #else
     return fnx_dp4a_c(a, b, c);
 #endif
 }
 __device__ __forceinline__ int fnx_dp4a_xmad(int a, int b, int c) {
 #if defined(__CUDA_ARCH__)
+#if defined(FNX_DP4A_NATIVE)
+    return __dp4a(a, b, c);
+#else
     int a01, a23, b01, b23;
     asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(a01) : "r"(a));   // byte 0, its sign, byte 1, its sign
     asm("prmt.b32 %0, %1, 0, 0xB3A2;" : "=r"(a23) : "r"(a));   // bytes 2 and 3 the same way
@@ -51,14 +66,17 @@ __device__ __forceinline__ int fnx_dp4a_xmad(int a, int b, int c) {
         "mad.wide.s16 %0, ah, bh, %0;\n\t}"
         : "+&r"(c) : "r"(a23), "r"(b23));
     return c;
+#endif
 #else
     return fnx_dp4a_c(a, b, c);
 #endif
 }
+#if !defined(FNX_DP4A_NATIVE)
 #ifdef FNX_DP4A_XMAD
 #define __dp4a fnx_dp4a_xmad
 #else
 #define __dp4a fnx_dp4a_vmad
+#endif
 #endif
 
 // the wait loops' short sleep, sm_70 on; here they simply spin

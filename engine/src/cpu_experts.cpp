@@ -1,6 +1,10 @@
 // cpu_experts.cpp: see cpu_experts.hpp. Compiled as plain C++ (no CUDA); the AVX2 kernels are target-attributed functions chosen at
 // run time, so the file builds with the project's flags on any x86-64 and falls back to the scalar steps elsewhere.
+// MSVC (Scream-1070's Windows build): no per-function target attribute, so the file is compiled /arch:AVX2 (engine/CMakeLists.txt)
+// and cpu_simd() checks with __cpuidex; a machine without AVX2 still runs the scalar steps, though the compiler may have vectorized
+// them with AVX2 — the Windows binary asks for an AVX2 CPU (every 10-series-era box has one).
 #include "cpu_experts.hpp"
+#include "win_compat.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,14 +19,23 @@
 #include <string>
 #include <thread>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
 #define FNX_CPUX_X86 1
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>   // __cpuidex (cpu_simd), _BitScanReverse64 (bitlen)
+#define FNX_CPUX_SIMD
+#define FNX_CPUX_NOINLINE __declspec(noinline)
+#else
 #include <pthread.h>
 #include <sched.h>
 #define FNX_CPUX_SIMD __attribute__((target("avx2,fma,f16c")))
+#define FNX_CPUX_NOINLINE __attribute__((noinline))
+#endif
 #else
 #define FNX_CPUX_X86 0
+#define FNX_CPUX_SIMD
+#define FNX_CPUX_NOINLINE
 #endif
 
 namespace fnx {
@@ -303,7 +316,23 @@ FNX_CPUX_SIMD void simd_f16_to_f32(const uint16_t* src, float* dst, size_t n) {
     for (; i < n; ++i) dst[i] = half_f(src[i]);
 }
 bool cpu_simd() {
+#if defined(_MSC_VER)
+    static const bool ok = [] {
+        int info[4];
+        __cpuidex(info, 0, 0);
+        if (info[0] < 1) return false;
+        __cpuidex(info, 1, 0);
+        const bool fma = (info[2] & (1 << 12)) != 0, f16c = (info[2] & (1 << 29)) != 0;
+        bool avx2 = false;
+        if (info[0] >= 7) {
+            __cpuidex(info, 7, 0);
+            avx2 = (info[1] & (1 << 5)) != 0;
+        }
+        return avx2 && fma && f16c;
+    }();
+#else
     static const bool ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+#endif
     return ok;
 }
 #else
@@ -387,7 +416,51 @@ void f16_to_f32(const uint16_t* src, float* dst, size_t n) {
 
 // ---- FNX_CPU_EXACT (cpu_experts.hpp): the oracle, on the integers
 namespace {
+#if defined(_MSC_VER)
+// MSVC has no __int128: the oracle's 128-bit unsigned integer, only the operations it uses (shifts, add, sub,
+// compare, the narrowing (unsigned) cast). The same values as the unsigned __int128 below, on every compiler.
+struct u128 {
+    uint64_t lo = 0, hi = 0;
+    u128() {}
+    u128(uint64_t l, uint64_t h = 0) : lo(l), hi(h) {}
+    u128 operator<<(unsigned s) const {
+        if (s == 0) return *this;
+        if (s >= 128) return u128();
+        if (s >= 64) return u128(lo << (s - 64));
+        return u128(lo << s, (hi << s) | (lo >> (64 - s)));
+    }
+    u128 operator>>(unsigned s) const {
+        if (s == 0) return *this;
+        if (s >= 128) return u128();
+        if (s >= 64) return u128(hi >> (s - 64));
+        return u128((lo >> s) | (hi << (64 - s)), hi >> s);
+    }
+    u128 operator+(const u128& o) const { return u128(lo + o.lo, hi + o.hi + (lo + o.lo < lo ? 1u : 0u)); }
+    u128 operator-(const u128& o) const { return u128(lo - o.lo, hi - o.hi - (lo < o.lo ? 1u : 0u)); }
+    u128& operator++() {
+        *this = *this + u128(1);
+        return *this;
+    }
+    bool operator==(const u128& o) const { return lo == o.lo && hi == o.hi; }
+    bool operator!=(const u128& o) const { return !(*this == o); }
+    bool operator>(const u128& o) const { return hi != o.hi ? hi > o.hi : lo > o.lo; }
+    bool operator<(const u128& o) const { return o > *this; }
+    u128 operator&(const u128& o) const { return u128(lo & o.lo, hi & o.hi); }
+    // explicit: an implicit conversion would make every comparison and shift ambiguous with the built-in ones.
+    // The two the oracle's casts need: (uint64_t)/(unsigned) truncations and the (q & 1) in a condition
+    explicit operator uint64_t() const { return lo; }
+    explicit operator unsigned() const { return (unsigned) lo; }
+    explicit operator bool() const { return (lo | hi) != 0; }
+};
+inline int fnx_cpu_clzll(uint64_t x) {   // leading zeros of a nonzero 64-bit value
+    unsigned long i = 0;
+    _BitScanReverse64(&i, x);
+    return 63 - (int) i;
+}
+#define __builtin_clzll fnx_cpu_clzll
+#else
 typedef unsigned __int128 u128;
+#endif
 struct H16 {   // cls 0: finite, (-1)^sign * m * 2^e; 1: infinite; 2: NaN
     int sign, cls;
     uint32_t m;
@@ -806,7 +879,7 @@ FNX_CPUX_SIMD inline void tr8x32(const __m256i* v, uint8_t* out) {
     _mm256_store_si256(o + 6, _mm256_unpacklo_epi32(b3, b7));
     _mm256_store_si256(o + 7, _mm256_unpackhi_epi32(b3, b7));
 }
-FNX_CPUX_SIMD __attribute__((noinline)) void tr_probe(uint8_t* map) {   // the transpose run on the positions' own numbers
+FNX_CPUX_SIMD FNX_CPUX_NOINLINE void tr_probe(uint8_t* map) {   // the transpose run on the positions' own numbers
     alignas(32) uint8_t id[32], out[256];
     for (int l = 0; l < 32; ++l) id[l] = (uint8_t) l;
     __m256i v[8];
@@ -895,7 +968,7 @@ void chain32_ref(const __m256 (*W)[2], const float* x, __m256* v) {
 // The chains' ends of nr runs times nt tokens (v[(k nr + r) 4 + i]) into the rows' fp32 sums as the card adds them, s + (lo + hi), a
 // run after the other: in round-to-nearest, so in a function of its own (the compiler knows nothing of MXCSR and may not move these
 // adds among the chains' steps). A run whose sums are not finite left fp16's range on the way: again by the oracle
-FNX_CPUX_SIMD __attribute__((noinline)) void fold_runs(const __m256 (*W)[2], const float* const* x, int col, int nt, int nr, __m256* v, __m256 (*acc)[2], unsigned rn,
+FNX_CPUX_SIMD FNX_CPUX_NOINLINE void fold_runs(const __m256 (*W)[2], const float* const* x, int col, int nt, int nr, __m256* v, __m256 (*acc)[2], unsigned rn,
                                                        unsigned rz) {
     _mm_setcsr(rn);
     const __m256 z = _mm256_setzero_ps();
@@ -1307,7 +1380,7 @@ struct Pool::Impl {
         }
     }
     void loop(int cpu) {
-#if FNX_CPUX_X86
+#if FNX_CPUX_X86 && !defined(_WIN32)
         if (cpu >= 0) {
             cpu_set_t set;
             CPU_ZERO(&set);
@@ -1315,7 +1388,7 @@ struct Pool::Impl {
             pthread_setaffinity_np(pthread_self(), sizeof set, &set);
         }
 #else
-        (void) cpu;
+        (void) cpu;   // Windows: the pool's threads are not pinned (the CPU list is empty there anyway)
 #endif
         uint32_t seen = 0;
         auto last = std::chrono::steady_clock::now();

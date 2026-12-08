@@ -23,6 +23,7 @@
 #endif
 #include "owned.hpp"
 #include "numa_ring.hpp"   // numa_ring_patch.py
+#include "win_compat.hpp"   // the __builtin_* fallbacks MSVC lacks (dalloc's __builtin_FILE/__builtin_LINE)
 
 namespace fnx {
 

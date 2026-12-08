@@ -11,6 +11,10 @@
 #pragma once
 #include "cpu_experts.hpp"
 
+#if defined(_MSC_VER)
+#include <intrin.h>   // cpu_pause's _mm_pause (MSVC has no __builtin_ia32_pause)
+#endif
+
 namespace fnx {
 namespace {
 
@@ -528,7 +532,11 @@ int cpu_node_of(int dev) {   // the card's NUMA node from sysfs, -1 unknown
 
 inline void cpu_pause() {
 #if defined(__x86_64__)
+#if defined(_MSC_VER)
+    _mm_pause();
+#else
     __builtin_ia32_pause();
+#endif
 #endif
     cpux::warm256();
 }

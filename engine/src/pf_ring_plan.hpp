@@ -22,7 +22,7 @@ struct PfRingOp {
         PASS,      // the finished part `part` from the gathered rows to the same place on the next card
         SIGNAL,    // flag `step` on the next card (after this card's copies so far)
         WAIT,      // until this card's flag `step` is set
-        OUT,       // the gathered rows (every part finished) back into x
+        OUT_ROWS,  // the gathered rows (every part finished) back into x   (OUT would be Windows' empty SAL macro)
         // the direct gather (pf_ring_plan_direct): the finishing add stores the part into EVERY card's gathered rows (this card's too), then
         // each other card gets a flag of its own for it, so there is no forwarding hop (n - 2 hops fewer in sequence, no host-to-host copy)
         GADD,      // ADD (fin) of `part` with the result stored in every card's gathered rows
@@ -70,7 +70,7 @@ inline std::vector<PfRingOp> pf_ring_plan(int n, int g) {
         ops.push_back({K::SIGNAL, -1, -1, n - 1 + f});
     }
     ops.push_back({K::WAIT, -1, -1, 2 * n - 3});   // the last part arrived: all here
-    ops.push_back({K::OUT});
+    ops.push_back({K::OUT_ROWS});
     for (const PfRingOp& o : ops)
         if (o.part < -1 || o.part >= n || o.hop < -1 || o.hop >= n - 1 || o.step < -1 || o.step >= pf_ring_steps(n))
             throw std::logic_error("pf_ring_plan: card " + std::to_string(g) + " of " + std::to_string(n) + ": a step out of range");
@@ -101,7 +101,7 @@ inline std::vector<PfRingOp> pf_ring_plan_direct(int n, int g) {
     ops.push_back(add);
     ops.push_back({K::SIGNALA});
     ops.push_back({K::WAITA});
-    ops.push_back({K::OUT});
+    ops.push_back({K::OUT_ROWS});
     return ops;
 }
 

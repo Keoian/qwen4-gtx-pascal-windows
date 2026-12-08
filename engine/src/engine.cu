@@ -8,8 +8,11 @@
 #include "p100_over.hpp"
 
 #include <cuda_runtime.h>
+
+#if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -1641,7 +1644,7 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
         for (size_t i = 0; i < pages.size();) {   // runs of whole pages, one call each
             size_t j = i + 1;
             while (j < pages.size() && pages[j] <= pages[j - 1] + PG) ++j;
-            madvise((void*) pages[i], pages[j - 1] + PG - pages[i], MADV_WILLNEED);
+            fnx_madvise_willneed((void*) pages[i], pages[j - 1] + PG - pages[i]);
             i = j;
         }
     }
