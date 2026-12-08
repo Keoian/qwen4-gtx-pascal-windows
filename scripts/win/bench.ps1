@@ -1,0 +1,52 @@
+# bench.ps1 — Phase 3's baseline: prompt-reading and token-writing speed of Q2_K_XL on the single 1070.
+# The engine times each request itself (the DONE line carries prompt_ms/decode_ms), so raw token ids are fine:
+# the work a window does depends on the row count, not the values. Greedy (temperature=0) both requests:
+# a 16-token warm-up first (clocks, any lazy capture), then the bench: a 512-id prompt, 128 tokens written.
+$ErrorActionPreference = 'Stop'
+$env:FNX_CPU_EXPERTS = '1'
+$env:FNX_P100_DMA = '1'
+$env:FNX_P100_ATTN_DEC = '1'
+$env:FNX_SH_IN = '0'
+$env:FNX_ARENA_RESERVE_MIB = '256'
+$env:FNX_PF_STAGE_MIB = '128'
+$env:FNX_EXPERT_PROFILE = 'C:\git\ai\Scream-1070\engine\data\expert-routes-q35.bin'
+
+$dir = 'C:\git\ai\Scream-1070\build\split'
+$exe = Join-Path $dir 'strata-split-1.exe'
+$model = 'C:\git\PolyStrata-data\models\qwen4-35B-A3B-UD-Q2_K_XL\Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf'
+$vocab = 'C:\git\ai\Scream-1070\engine\data\draft_vocab_en.bin'
+$work = Join-Path $env:TEMP 'opencode\bench'
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+$req = Join-Path $work 'req.txt'
+$out = Join-Path $work 'stdout.txt'
+$err = Join-Path $work 'stderr.txt'
+Remove-Item $req, $out, $err -ErrorAction SilentlyContinue
+
+$ids = (1..512 | ForEach-Object { (($_ * 7919 + 12345) % 150000) + 1 }) -join ','
+'GEN 16 temperature=0 100,200,300' | Set-Content $req
+"GEN 128 temperature=0 $ids" | Add-Content $req
+
+$p = Start-Process -FilePath $exe -ArgumentList @('--serve', '--native', "`"$model`"", '--mtp', 'nextn', '--draft-vocab', "`"$vocab`"", '--max-context', '4096') -WorkingDirectory $dir -RedirectStandardInput $req -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -WindowStyle Hidden
+
+$deadline = (Get-Date).AddMinutes(25)
+$dones = 0
+while ((Get-Date) -lt $deadline -and $dones -lt 2) {
+    Start-Sleep -Seconds 5
+    if ($p.HasExited) { break }
+    $o = Get-Content $out -ErrorAction SilentlyContinue
+    $dones = @($o | Where-Object { $_ -match '^DONE' }).Count
+    if ($o -match '^ERR') { Write-Host "ENGINE ERR: $($o | Where-Object { $_ -match '^ERR' } | Select-Object -First 1)"; break }
+}
+if (-not $p.HasExited) { $p | Stop-Process -Force -ErrorAction SilentlyContinue }
+Write-Host '--- stdout ---'
+Get-Content $out -ErrorAction SilentlyContinue | Where-Object { $_ -match '^(DONE|ERR|PP|RESUME)' -or $_ -notmatch '^\s*$' } | Select-Object -Last 12
+Write-Host '--- stderr tail ---'
+Get-Content $err -Tail 8 -ErrorAction SilentlyContinue
+Write-Host '--- parsed ---'
+Get-Content $out -ErrorAction SilentlyContinue | Where-Object { $_ -match '^DONE' } | ForEach-Object {
+    $f = $_ -split ' '
+    # DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_acc> <drafts_off> <reused>
+    $gen = [int]$f[1]; $pt = [int]$f[2]; $pms = [double]$f[3]; $dms = [double]$f[4]
+    if ($pms -gt 0) { Write-Host ("prompt: {0} tokens in {1:N0} ms = {2:N1} tok/s reading" -f $pt, $pms, $pt * 1000 / $pms) }
+    if ($dms -gt 0) { Write-Host ("writing: {0} tokens in {1:N0} ms = {2:N1} tok/s" -f $gen, $dms, $gen * 1000 / $dms) }
+}
