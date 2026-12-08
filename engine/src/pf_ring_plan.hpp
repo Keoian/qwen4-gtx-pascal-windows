@@ -41,7 +41,11 @@ constexpr int pf_ring_steps(int n) { return 2 * n - 2 > 4 ? 2 * n - 2 : 4; }
 // card g's steps; every op's part is in [0, n), hop in [0, n - 1) and step in [0, pf_ring_steps(n)) where it has one, so
 // pf_ring_run indexes its slots and flags with them unchecked
 inline std::vector<PfRingOp> pf_ring_plan(int n, int g) {
-    if (n < 2 || g < 0 || g >= n)
+    if (n == 1) {
+        if (g != 0) throw std::invalid_argument("pf_ring_plan: card " + std::to_string(g) + " of 1");
+        return {};   // one card (Scream-1070): its own addend is the whole sum, the gather has nothing to gather
+    }
+    if (g < 0 || g >= n)
         throw std::invalid_argument("pf_ring_plan: card " + std::to_string(g) + " of " + std::to_string(n) + " (2 cards at least)");
     using K = PfRingOp;
     auto mod = [n](int v) { return ((v % n) + n) % n; };
@@ -82,7 +86,11 @@ constexpr int pf_gather_slot(int n, int g, int d) { return ((g - d - 1) % n + n)
 
 // card g's steps with the direct gather: the same reduce-scatter hops, then the finished part goes to every card at once
 inline std::vector<PfRingOp> pf_ring_plan_direct(int n, int g) {
-    if (n < 2 || g < 0 || g >= n) throw std::invalid_argument("pf_ring_plan_direct: card " + std::to_string(g) + " of " + std::to_string(n));
+    if (n == 1) {
+        if (g != 0) throw std::invalid_argument("pf_ring_plan_direct: card " + std::to_string(g) + " of 1");
+        return {};   // one card (Scream-1070): as pf_ring_plan, nothing to gather
+    }
+    if (g < 0 || g >= n) throw std::invalid_argument("pf_ring_plan_direct: card " + std::to_string(g) + " of " + std::to_string(n));
     using K = PfRingOp;
     auto mod = [n](int v) { return ((v % n) + n) % n; };
     std::vector<PfRingOp> ops;

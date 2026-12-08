@@ -90,6 +90,7 @@ template <typename T> T* halloc(size_t n) {
 // (the exchange buffers between the cards); released by ~Engine
 template <typename T> T* hxalloc(size_t n) {
     void* p = nullptr;
+    if (n == 0) n = 1;   // a one card build's exchange buffers hold nothing (Scream-1070); a word keeps cudaHostAlloc happy
     RingNumaScope numa;   // numa_ring_patch.py: FNX_NUMA_RING
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
     if (e != cudaSuccess) {

@@ -448,8 +448,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         }
         // one hop for the window sums and the attention merge on 3 or more cards (FNX_ONEHOP=0: the rings); the mailboxes live in the ring's buffers
         // FNX_ONEHOP=2 (upstream's screen, 8969119a): the one-hop sum on two cards too (each card adds the two fp16-rounded addends in fp32: one host
-        // round trip instead of two; the sums differ in the last bits)
-        const bool onehop = (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
+        // round trip instead of two; the sums differ in the last bits). One card (Scream-1070): never — there is nobody to hop to
+        const bool onehop = NCARD > 1 && (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
         cb_[c]->ring.onehop = cb_[c]->att_ring.onehop = onehop;
         cb_[c]->ring.x1 = NCARD == 2 && !onehop && env_int("FNX_RING_X1", 0) != 0;   // the window sums only (not the attention merge)
         if (c == 0 && cb_[c]->ring.x1) std::fprintf(stderr, "fnx: FNX_RING_X1: the window sums in one host round trip (the ring's bits)\n");

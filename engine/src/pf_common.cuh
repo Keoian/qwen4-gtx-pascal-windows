@@ -48,6 +48,7 @@ inline std::vector<std::pair<char*, size_t>>* pf_carve = nullptr;
 // holds: which of the two this allocation died between is the whole question when the pool is sized from free VRAM
 template <typename T> T* palloc(size_t n) {
     void* p = nullptr;
+    if (n == 0) n = 1;   // a one card build's receive buffers hold nothing (Scream-1070); a value keeps cudaMalloc happy
     if (pf_carve) {
         const size_t want = n * sizeof(T);
         for (auto& r : *pf_carve) {
@@ -82,6 +83,7 @@ template <typename T> T* palloc(size_t n) {
 // buffers and flags), released by ~Engine
 template <typename T> T* hpalloc(size_t n) {
     void* p = nullptr;
+    if (n == 0) n = 1;   // a one card build's receive buffers hold nothing (Scream-1070); a value keeps cudaHostAlloc happy
     RingNumaScope numa;   // numa_ring_patch.py: FNX_NUMA_RING
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
     if (e != cudaSuccess) throw std::runtime_error("prefill: cudaHostAlloc of " + std::to_string(n * sizeof(T) >> 20) + " MiB: " + cudaGetErrorString(e));
@@ -196,7 +198,12 @@ static __global__ void k_pfr_out_chk(const __half2* __restrict__ ag, float2* __r
 // card has read its slot. The ring plan only (not the direct gather)
 template <typename Ring>
 inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned seq, unsigned* err, cudaStream_t s, bool rs_only = false) {
-    if (r.plan.empty() || r.plan.front().part != g) throw std::runtime_error("prefill: the ring's plan is not card " + std::to_string(g) + "'s");
+    if (r.plan.empty()) {
+        if (NCARD != 1) throw std::runtime_error("prefill: the ring's plan is empty on a " + std::to_string(NCARD) + "-card build");
+        // one card (Scream-1070): x already holds the whole sums — the round is the identity
+        return;
+    }
+    if (r.plan.front().part != g) throw std::runtime_error("prefill: the ring's plan is not card " + std::to_string(g) + "'s");
     if (rs_only)
         for (const PfRingOp& o : r.plan)
             if (o.k == PfRingOp::GADD) throw std::runtime_error("prefill: the reduce-scatter alone takes the ring plan, not the direct gather");

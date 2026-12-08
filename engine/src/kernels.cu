@@ -744,6 +744,16 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
         return __uint_as_float((unsigned) w);
     };
     // hop 1: my partial of chunk g - 1
+#if FNX_NCARD == 1
+    // one card (Scream-1070): every head is this card's and its partial is the whole of it — the merge is
+    // the gate over the card's own chunk, with nothing to take from anywhere (the receive buffer is one word
+    // and never read)
+    {
+        const float m = mine(0, HD), z = mine(0, HD + 1), a = mine(0, i);
+        const int hg = hl;   // card 0 owns every head
+        out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+    }
+#else
     {
         const int c = (g + NCARD - 1) % NCARD;
         put(word(nin, 0, i), mine(c, i));
@@ -771,6 +781,7 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
         const int hg = g * ATT_OWN + hl;
         out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
     }
+#endif
 }
 
 // The same merge in ONE hop (NCARD > 2): card g pushes its partial of chunk c into owner c's receive slot (slot (g - c - 1) mod NCARD, one per
@@ -1964,6 +1975,13 @@ size_t ring_ag_words(int rows) { return (size_t) 2 * rows * N * 2; }
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m) {
     ring_call_check(call, "ring_sum");
     if (T > r.rows) throw std::runtime_error("ring_sum: more rows than the ring's buffers hold");
+#if FNX_NCARD == 1
+    // one card (Scream-1070): the card computed the whole FF width of every row, so x already holds the
+    // finished sums — the ring has nothing to gather and the round is the identity (the buffers are allocated,
+    // one word, and never touched)
+    (void) r; (void) x; (void) T; (void) tag; (void) st; (void) m;
+    return;
+#else
     if (r.flags && T > MAXT) {
         if (r.f32) throw std::runtime_error("ring_sum: the chunk ring carries fp16 only");
         const int grid = std::min(RB_BLOCKS, std::max(4, (T * NP / NCARD + 255) / 256));
@@ -2001,6 +2019,7 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
     if (r.f32) k_ring<true><<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
     else k_ring<false><<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
     ck_launch("ring_sum");
+#endif
 }
 
 void top_tokens(float* logits, int n, int T, int v0, const int* pen_tok, const int* pen_cnt, const int* pen_n, int pen_stride,
