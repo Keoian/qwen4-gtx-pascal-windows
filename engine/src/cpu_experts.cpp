@@ -19,7 +19,7 @@
 #include <string>
 #include <thread>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
 #define FNX_CPUX_X86 1
 #include <immintrin.h>
 #if defined(_MSC_VER)
@@ -426,7 +426,7 @@ struct u128 {
     u128 operator<<(unsigned s) const {
         if (s == 0) return *this;
         if (s >= 128) return u128();
-        if (s >= 64) return u128(lo << (s - 64));
+        if (s >= 64) return u128(0, lo << (s - 64));   // the shifted-out bits land in the hi word
         return u128(lo << s, (hi << s) | (lo >> (64 - s)));
     }
     u128 operator>>(unsigned s) const {
@@ -632,7 +632,14 @@ FNX_CPUX_SIMD inline float hsum(__m256 s) {
     r = _mm_add_ss(r, _mm_shuffle_ps(r, r, 1));
     return _mm_cvtss_f32(r);
 }
-FNX_CPUX_SIMD inline float half_s(const uint8_t* p) { return _cvtsh_ss(rd16(p)); }
+FNX_CPUX_SIMD inline float half_s(const uint8_t* p) {
+#if defined(_MSC_VER)
+    // MSVC has no scalar F16C intrinsics: the vector conversion with the half broadcast into every lane
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16((short) rd16(p))));
+#else
+    return _cvtsh_ss(rd16(p));
+#endif
+}
 FNX_CPUX_SIMD inline __m256 dot32(__m256 w0, __m256 w1, __m256 w2, __m256 w3, const float* x) {
     return _mm256_fmadd_ps(w3, _mm256_loadu_ps(x + 24),
                            _mm256_fmadd_ps(w2, _mm256_loadu_ps(x + 16), _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + 8), _mm256_mul_ps(w0, _mm256_loadu_ps(x)))));
@@ -824,7 +831,15 @@ FNX_CPUX_SIMD void down_chunk_k(const Work& w, const Expert& e, int i0, int i1) 
 }
 // ---- FNX_CPU_EXACT's kernels: 16 rows at a time, a row a lane of two vectors, each lane's two chains the card's two chains of that row
 FNX_CPUX_SIMD inline __m256 rn16(__m256 v) { return _mm256_cvtph_ps(_mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT)); }
-FNX_CPUX_SIMD inline float rn16s(float f) { return _cvtsh_ss(_cvtss_sh(f, _MM_FROUND_TO_NEAREST_INT)); }
+FNX_CPUX_SIMD inline float rn16s(float f) {
+#if defined(_MSC_VER)
+    // MSVC has no scalar F16C intrinsics: the same two instructions as the vector forms below,
+    // broadcast (VCVTPS2PH to nearest, then VCVTPH2PS back)
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set1_ps(f), _MM_FROUND_TO_NEAREST_INT)));
+#else
+    return _cvtsh_ss(_cvtss_sh(f, _MM_FROUND_TO_NEAREST_INT));
+#endif
+}
 // fp16(w * x + c) of fp16 values held in floats, as the card's HFMA2 gives it, with MXCSR rounding toward zero (the kernels set it).
 // w * x is exact in fp32, as every product of two fp16 values. a: the fp32 sum, truncated. d = c - a, truncated, is -(w x) exactly
 // when a is the sum, and never otherwise: a miss would need the truncation's error under one fp32 place of w x, but that error is a
@@ -1308,7 +1323,18 @@ void keep_warm(bool on) { g_warm.store(on && cpu_simd(), std::memory_order_relax
 void warm256() {
 #if FNX_CPUX_X86
     if (g_warm.load(std::memory_order_relaxed))
+#if defined(_MSC_VER)
+        // MSVC x64 has no inline asm: two 256-bit FMAs whose result reaches a volatile sink keep
+        // the 256-bit state warm (the compiler puts vzeroupper at the function's end itself)
+        {
+            static volatile float sink = 0.f;
+            const __m256 a = _mm256_set1_ps(1.0f), b = _mm256_set1_ps(0.5f);
+            const __m256 c = _mm256_fmadd_ps(_mm256_fmadd_ps(a, b, a), b, a);
+            sink = _mm_cvtss_f32(_mm256_castps256_ps128(c));
+        }
+#else
         __asm__ __volatile__("vfmadd231ps %%ymm15, %%ymm15, %%ymm15\n\tvfmadd231ps %%ymm14, %%ymm14, %%ymm14\n\tvzeroupper" : : : "xmm14", "xmm15");
+#endif
 #endif
 }
 namespace {

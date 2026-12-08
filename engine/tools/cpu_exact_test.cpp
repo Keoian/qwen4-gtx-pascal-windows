@@ -60,6 +60,7 @@ uint16_t hw16(float f) {
         if ((m >> (shift - 1)) & 1u && ((m & ((1u << (shift - 1)) - 1)) || (h & 1u))) ++h;
         return (uint16_t) (s | h);
     }
+    if (e >= 31) return (uint16_t) (s | 0x7c00u);   // overflow to infinity
     uint32_t h = ((uint32_t) e << 10) | (m >> 13);
     if ((m >> 12) & 1u && ((m & 0xfffu) || (h & 1u))) ++h;   // nearest, ties to even
     return (uint16_t) (s | h);

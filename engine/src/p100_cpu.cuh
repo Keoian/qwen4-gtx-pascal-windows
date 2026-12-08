@@ -531,7 +531,7 @@ int cpu_node_of(int dev) {   // the card's NUMA node from sysfs, -1 unknown
 }
 
 inline void cpu_pause() {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)   // MSVC defines _M_X64, not __x86_64__
 #if defined(_MSC_VER)
     _mm_pause();
 #else
