@@ -37,13 +37,13 @@ static std::vector<PfRingOp> written(int n, int g) {
     std::vector<PfRingOp> v = {op(K::PACK, a), op(K::SEND, a, 0), op(K::SIGNAL, -1, -1, 0)};
     if (n == 2) {
         for (const PfRingOp& o : {op(K::WAIT, -1, -1, 0), op(K::ADD, c, 0, -1, true), op(K::PASS, c), op(K::SIGNAL, -1, -1, 1),
-                                  op(K::WAIT, -1, -1, 1), op(K::OUT)})
+                                  op(K::WAIT, -1, -1, 1), op(K::OUT_ROWS)})
             v.push_back(o);
         return v;
     }
     for (const PfRingOp& o : {op(K::WAIT, -1, -1, 0), op(K::ADD, b, 0), op(K::SEND, b, 1), op(K::SIGNAL, -1, -1, 1),
                               op(K::WAIT, -1, -1, 1), op(K::ADD, c, 1, -1, true), op(K::PASS, c), op(K::SIGNAL, -1, -1, 2),
-                              op(K::WAIT, -1, -1, 2), op(K::PASS, a), op(K::SIGNAL, -1, -1, 3), op(K::WAIT, -1, -1, 3), op(K::OUT)})
+                              op(K::WAIT, -1, -1, 2), op(K::PASS, a), op(K::SIGNAL, -1, -1, 3), op(K::WAIT, -1, -1, 3), op(K::OUT_ROWS)})
         v.push_back(o);
     return v;
 }
@@ -172,7 +172,7 @@ static bool simulate(int n, int sums, unsigned seed) {
             nx.flag[(size_t) (set * steps + o.step)] = c.seq;
             for (const Copied& p : c.pending) (p.ag ? ag(nx, p.i) : in(nx, p.i)).step = o.step;
             c.pending.clear();
-        } else if (o.k == K::OUT) {
+        } else if (o.k == K::OUT_ROWS) {
             for (int k = 0; k < n; ++k) {
                 Slot& s = ag(c, k);
                 if (!readable(c, s, set) || s.addends != all) {

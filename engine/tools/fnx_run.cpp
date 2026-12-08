@@ -300,7 +300,14 @@ static bool same_bytes(const std::string& a, const std::string& b) {
 }
 static std::string lab_dir() {
     if (const char* d = std::getenv("FNX_LAB_DIR")) return d;
+#ifdef _WIN32
+    // Windows: no uid — the user's name under %TEMP% stands in
+    const char* t = std::getenv("TEMP");
+    const char* u = std::getenv("USERNAME");
+    return std::string(t ? t : ".") + "\\fnx-lab-" + (u ? u : "user");
+#else
     return "/tmp/fnx-lab-" + std::to_string(getuid());
+#endif
 }
 
 // The exactness bar (README, "Exactness"): llama.cpp's CPU backend against its CUDA one, teacher-forced on the same
@@ -426,17 +433,38 @@ static std::string run_identity(const char* model) {
 #endif
     id += "code " + loaded_code() + "\n";
     std::string rev;
+#ifdef _WIN32
+    // Windows: git's describe through _popen, cmd's quoting; the record is diagnostic only
+    if (std::FILE* p = _popen("git -C \"" FNX_DIR "\" describe --always --dirty --abbrev=12 2>&1", "r")) {
+        char buf[256];
+        while (std::fgets(buf, sizeof buf, p)) rev += buf;
+        if (_pclose(p) != 0) rev = "unknown (git: " + rev + ")";
+    }
+#else
     if (std::FILE* p = popen("git -C '" FNX_DIR "' describe --always --dirty --abbrev=12 2>&1", "r")) {
         char buf[256];
         while (std::fgets(buf, sizeof buf, p)) rev += buf;
         if (pclose(p) != 0) rev = "unknown (git: " + rev + ")";
     }
+#endif
     while (!rev.empty() && (rev.back() == '\n' || rev.back() == ' ')) rev.pop_back();
     id += "tree " FNX_DIR " " + rev + "\n";
     id += build_line(fnx::NCARD, fnx::ring_f32(), fnx::rope_scale()) + "\n";
     std::vector<std::string> env;
+#ifdef _WIN32
+    // Windows: walk the environment block (no `environ` here)
+    {
+        const CHAR* block = GetEnvironmentStringsA();
+        for (const CHAR* e = block; *e;) {
+            if (!std::strncmp(e, "FNX_", 4)) env.emplace_back(e);
+            e += std::strlen(e) + 1;
+        }
+        FreeEnvironmentStringsA((LPCH) block);
+    }
+#else
     for (char** e = environ; *e; ++e)
         if (!std::strncmp(*e, "FNX_", 4)) env.emplace_back(*e);
+#endif
     std::sort(env.begin(), env.end());
     id += "env";
     for (const std::string& e : env) id += " " + e;
@@ -806,10 +834,18 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         if (theirs.empty()) theirs = build_line(3, id_line(base_id, "env").find(" FNX_RING_F32=1") != std::string::npos);
         if (theirs != id_line(me, "build")) {
             const char* rs = std::getenv("FNX_ROPE_SCALE");
+#ifdef _WIN32
+            const char* u = std::getenv("USERNAME");
+            std::printf("exact: the base in %s is another build's (%s; this one: %s): give this build a lab directory of its own, "
+                        "FNX_LAB_DIR=%%TEMP%%\\fnx-lab-%s-%dcard%s%s\n",
+                        dir.c_str(), theirs.c_str(), id_line(me, "build").c_str(), u ? u : "user", fnx::NCARD, rs ? "-yarn" : "",
+                        rs ? rs : "");
+#else
             std::printf("exact: the base in %s is another build's (%s; this one: %s): give this build a lab directory of its own, "
                         "FNX_LAB_DIR=/tmp/fnx-lab-%u-%dcard%s%s\n",
                         dir.c_str(), theirs.c_str(), id_line(me, "build").c_str(), (unsigned) getuid(), fnx::NCARD, rs ? "-yarn" : "",
                         rs ? rs : "");
+#endif
             return 1;
         }
     }

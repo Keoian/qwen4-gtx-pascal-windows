@@ -197,7 +197,7 @@ int bench(int argc, char** argv) {
         (void) mask;   // Windows: one node, no mempolicy — the bench measures the pages wherever they land
 #endif
     }
-    uint8_t* mem = (uint8_t*) fnx_alloc_anon(per * POOL);
+    uint8_t* mem = (uint8_t*) fnx::fnx_alloc_anon(per * POOL);
     if (!mem) { std::perror("alloc"); return 2; }
     {   // one random expert, copied POOL times with its scales kept sane
         std::vector<uint8_t> one(per);

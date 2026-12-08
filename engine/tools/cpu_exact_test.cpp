@@ -39,8 +39,32 @@ bool same16(uint16_t a, uint16_t b) { return a == b || (h_nan(a) && h_nan(b)); }
 bool same32(float a, float b) { return fbits(a) == fbits(b) || (std::isnan(a) && std::isnan(b)); }
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((target("f16c")))
-#endif   // MSVC: the file is compiled /arch:AVX2 (engine/CMakeLists.txt), F16C included
 uint16_t hw16(float f) { return _cvtss_sh(f, _MM_FROUND_TO_NEAREST_INT); }
+#else
+// MSVC has no F16C intrinsics at all (no /arch level exposes them): the software float -> half
+// (nearest, ties to even — model.cpp's f32_to_f16 — with NaN staying NaN and Inf staying Inf), so
+// the oracle check below becomes oracle against an independent software conversion instead of
+// against the hardware instruction
+uint16_t hw16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t s = (u >> 16) & 0x8000u, ex = (u >> 23) & 0xffu;
+    if (ex == 255) return (uint16_t) (s | ((u & 0x7fffffu) ? 0x7e00u : 0x7c00u));
+    const int e = (int) ex - 127 + 15;
+    uint32_t m = u & 0x7fffffu;
+    if (e <= 0) {   // subnormal or zero in f16
+        if (e < -10) return (uint16_t) s;
+        m |= 0x800000u;
+        const int shift = 14 - e;
+        uint32_t h = m >> shift;
+        if ((m >> (shift - 1)) & 1u && ((m & ((1u << (shift - 1)) - 1)) || (h & 1u))) ++h;
+        return (uint16_t) (s | h);
+    }
+    uint32_t h = ((uint32_t) e << 10) | (m >> 13);
+    if ((m >> 12) & 1u && ((m & 0xfffu) || (h & 1u))) ++h;   // nearest, ties to even
+    return (uint16_t) (s | h);
+}
+#endif
 
 // a finite half: mostly in `lo..hi` binades (exponent fields), sometimes anything finite (subnormals, zeros, both signs)
 uint16_t rnd_half(int lo, int hi, bool sign = true) {
