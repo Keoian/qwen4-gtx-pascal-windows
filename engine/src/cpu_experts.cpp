@@ -4,6 +4,7 @@
 // and cpu_simd() checks with __cpuidex; a machine without AVX2 still runs the scalar steps, though the compiler may have vectorized
 // them with AVX2 — the Windows binary asks for an AVX2 CPU (every 10-series-era box has one).
 #include "cpu_experts.hpp"
+#include "tensor_convert.hpp"   // conv::dequantize: the IQ3_XXS/IQ3_S/IQ4_XS readers (ggml's reference ones)
 #include "win_compat.hpp"
 
 #include <algorithm>
@@ -357,6 +358,9 @@ size_t row_bytes(uint32_t type, int n) {
         case T_Q5_K: return n % 256 ? 0 : (size_t) n / 256 * 176;
         case T_Q6_K: return n % 256 ? 0 : (size_t) n / 256 * 210;
         case T_Q6_KH: return n % 128 ? 0 : (size_t) n / 128 * 106;
+        case T_IQ3_XXS: return n % 256 ? 0 : (size_t) n / 256 * 98;
+        case T_IQ3_S: return n % 256 ? 0 : (size_t) n / 256 * 110;
+        case T_IQ4_XS: return n % 256 ? 0 : (size_t) n / 256 * 136;
         default: return 0;
     }
 }
@@ -372,6 +376,9 @@ const char* type_name(uint32_t type) {
         case T_Q5_K: return "Q5_K";
         case T_Q6_K: return "Q6_K";
         case T_Q6_KH: return "Q6_K (half blocks)";
+        case T_IQ3_XXS: return "IQ3_XXS";
+        case T_IQ3_S: return "IQ3_S";
+        case T_IQ4_XS: return "IQ4_XS";
         default: return "?";
     }
 }
@@ -387,6 +394,9 @@ void decode_row_ref(uint32_t type, const uint8_t* src, int n, float* dst) {
         case T_Q5_K: ref_q5_k(src, n, dst); break;
         case T_Q6_K: ref_q6_k(src, n, dst); break;
         case T_Q6_KH: ref_q6_kh(src, n, dst); break;
+        // the Unsloth Dynamic types (Scream-1070's Qwen4 files): tensor_convert.hpp's ggml reference dequantizers -
+        // the same code the load-time conversion uses, checked against gguf-py on real tensors
+        case T_IQ3_XXS: case T_IQ3_S: case T_IQ4_XS: conv::dequantize(type, src, (size_t) n, dst); break;
         default: break;
     }
 }

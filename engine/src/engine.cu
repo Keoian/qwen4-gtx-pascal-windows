@@ -1843,7 +1843,13 @@ void prof_collect(int T) {
     ck(cudaMemcpy(t.data(), p.dev + (size_t) T * PROF_CAP, t.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost), "prof read");
     for (size_t i = 0; i + 1 < k.size(); ++i) p.sum[T][k[i]] += (double) (t[i + 1] - t[i]) / 1e6;
     ++p.windows[T];
-    if (++p.since < 100) return;
+    // FNX_PROF_EVERY (Scream-1070): report after this many windows a kind (100 upstream; 1-4 for a sick box's first look)
+    static const int every = [] {
+        const char* e = std::getenv("FNX_PROF_EVERY");
+        const int v = e ? std::atoi(e) : 100;
+        return v < 1 ? 1 : v;
+    }();
+    if (++p.since < every) return;
     p.since = 0;
     static const char* const names[PK_N] = {"hc", "qkvz+ab", "gdn", "out", "sum", "idx", "qkv", "att", "wo", "router", "cache", "gu", "down", "join", "head", "ple"};
     for (int w = 1; w <= MAXT; ++w) {

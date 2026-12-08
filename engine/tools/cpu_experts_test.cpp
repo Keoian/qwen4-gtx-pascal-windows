@@ -38,6 +38,9 @@ void fill_row(uint32_t type, int n, uint8_t* p) {
         case T_Q4_K: for (int b = 0; b < n / 256; ++b) put((size_t) b * 144, sane_half()), put((size_t) b * 144 + 2, sane_half()); break;
         case T_Q5_K: for (int b = 0; b < n / 256; ++b) put((size_t) b * 176, sane_half()), put((size_t) b * 176 + 2, sane_half()); break;
         case T_Q6_K: for (int b = 0; b < n / 256; ++b) put((size_t) b * 210 + 208, sane_half()); break;
+        case T_IQ3_XXS: for (int b = 0; b < n / 256; ++b) put((size_t) b * 98, sane_half()); break;
+        case T_IQ3_S: for (int b = 0; b < n / 256; ++b) put((size_t) b * 110, sane_half()); break;
+        case T_IQ4_XS: for (int b = 0; b < n / 256; ++b) put((size_t) b * 136, sane_half()); break;
         default: break;
     }
 }
@@ -79,7 +82,7 @@ int selftest() {
     int bad = 0;
     std::printf("AVX2 + FMA + F16C: %s\n", have_simd() ? "yes" : "no (the scalar steps only)");
     // 1. decoders: AVX2 against ggml's scalar steps
-    const uint32_t types[] = {T_Q4_0, T_Q5_0, T_Q5_1, T_Q8_0, T_IQ4_NL, T_Q4_K, T_Q5_K, T_Q6_K};
+    const uint32_t types[] = {T_Q4_0, T_Q5_0, T_Q5_1, T_Q8_0, T_IQ4_NL, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ3_XXS, T_IQ3_S, T_IQ4_XS};
     for (uint32_t t : types) {
         const int n = 2560;
         std::vector<uint8_t> row(row_bytes(t, n));

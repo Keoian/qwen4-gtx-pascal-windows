@@ -178,9 +178,11 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(split_${_tt} PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     add_test(NAME split_${_tt} COMMAND split_${_tt})
   endforeach()
-  # the CPU expert path's decoders, products and pool (FNX_CPU_EXPERTS; src/cpu_experts.cpp): plain C++, no GPU
+  # the CPU expert path's decoders, products and pool (FNX_CPU_EXPERTS; src/cpu_experts.cpp): plain C++, no GPU.
+  # FNX_27B/FNX_Q35: cpu_experts.cpp reads the IQ3 types through tensor_convert.hpp, which includes gguf.hpp
   add_executable(split_cpu_experts_test ${_sp}/tools/cpu_experts_test.cpp ${_sp}/src/cpu_experts.cpp ${_sp_win_compat})
   target_include_directories(split_cpu_experts_test PRIVATE ${_sp}/src)
+  target_compile_definitions(split_cpu_experts_test PRIVATE FNX_27B=0 FNX_Q35=${_fnx_q35})
   target_compile_features(split_cpu_experts_test PRIVATE cxx_std_17)
   set_target_properties(split_cpu_experts_test PROPERTIES CUDA_ARCHITECTURES OFF)
   target_link_libraries(split_cpu_experts_test PRIVATE Threads::Threads)
@@ -188,6 +190,7 @@ if(STRATA_BUILD_TESTS)
   # FNX_CPU_EXACT's arithmetic on the CPU (the oracle, the AVX2 fp16 FMA, the exact kernels against the card's steps), no GPU
   add_executable(split_cpu_exact_test ${_sp}/tools/cpu_exact_test.cpp ${_sp}/src/cpu_experts.cpp ${_sp_win_compat})
   target_include_directories(split_cpu_exact_test PRIVATE ${_sp}/src)
+  target_compile_definitions(split_cpu_exact_test PRIVATE FNX_27B=0 FNX_Q35=${_fnx_q35})
   target_compile_features(split_cpu_exact_test PRIVATE cxx_std_17)
   set_target_properties(split_cpu_exact_test PROPERTIES CUDA_ARCHITECTURES OFF)
   target_link_libraries(split_cpu_exact_test PRIVATE Threads::Threads)

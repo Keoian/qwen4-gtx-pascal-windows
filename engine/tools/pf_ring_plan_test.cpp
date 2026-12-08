@@ -199,7 +199,10 @@ int main() {
         for (int g = 0; g < n; ++g)
             if (fnx::pf_ring_plan(n, g) != written(n, g))
                 fail(std::to_string(n) + " cards, card " + std::to_string(g) + ": the plan is not the written sequence");
-    for (const auto& [n, g] : std::vector<std::pair<int, int>>{{1, 0}, {0, 0}, {3, 3}, {3, -1}}) {
+    // one card (Scream-1070): its own addend is the whole sum, the plan is empty and pf_ring_run takes it as the identity
+    if (!fnx::pf_ring_plan(1, 0).empty()) fail("pf_ring_plan(1, 0) is not the empty plan one card's gather needs");
+    if (!fnx::pf_ring_plan_direct(1, 0).empty()) fail("pf_ring_plan_direct(1, 0) is not the empty plan one card's gather needs");
+    for (const auto& [n, g] : std::vector<std::pair<int, int>>{{0, 0}, {3, 3}, {3, -1}}) {
         try {
             fnx::pf_ring_plan(n, g);
             fail("pf_ring_plan(" + std::to_string(n) + ", " + std::to_string(g) + ") made a plan");
