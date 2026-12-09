@@ -48,6 +48,20 @@ struct DmaCard {
     std::atomic<int> landed[EC_POOLS];  // each pool's count landed (DmaFill::done), read by the engine before each window
 };
 
+// FNX_HANDOFF_TRACE=1: both sides of the mailbox, timestamped, so a window that stalls says which side never
+// moved (docs/WINDOWS.md "The WDDM hand-off"). A line per list: too loud to serve with, enough to read one.
+bool dma_trace_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("FNX_HANDOFF_TRACE");
+        return e && std::atoi(e) != 0;
+    }();
+    return on;
+}
+// FNX_SPIN_TIMEOUT_CYC: the wait kernels' budget in GPU cycles. The default 4e9 is ~2 s at ~1.9 GHz, which is
+// what turns one stalled hand-off into 82 s a round; a smaller one makes the same stall readable in
+// milliseconds. Set once at startup, read by the kernels at run time (it is not a graph node argument).
+__device__ long long g_dma_spin_budget = 4000000000LL;
+
 __global__ void __launch_bounds__(32) k_dma_publish(ExpertCache ec, int p, const int* __restrict__ list, DmaBox* box, DmaDev* d, size_t gu_bytes, size_t dn_bytes) {
     const int n = min(list[0], DMA_MAX), lane = threadIdx.x;
     for (int k = lane; k < n; k += 32) {
@@ -78,8 +92,11 @@ __global__ void __launch_bounds__(32) k_dma_wait(DmaDev* d) {
     if (want == 0) return;
     const long long t0 = clock64();
     while ((int) (*(volatile unsigned*) &d->flag - want) < 0) {
-        if (clock64() - t0 > 4000000000LL) {   // ~3 s: the host thread is gone
+        if (clock64() - t0 > g_dma_spin_budget) {   // the host thread never answered. It used to be silent about it: 0 tok/s, no ERR
             atomicOr(&d->err, 1u);
+            printf("fnx: k_dma_wait: list %u never landed in %lld cycles (flag %u flag_gu %u gu_done[0] %u dn_done[0] %u seq %u)\n",
+                   want, (long long) (clock64() - t0), *(volatile unsigned*) &d->flag, *(volatile unsigned*) &d->flag_gu,
+                   *(volatile unsigned*) &d->gu_done[0], *(volatile unsigned*) &d->dn_done[0], *(volatile unsigned*) &d->seq);
             break;
         }
     }
@@ -128,8 +145,10 @@ __global__ void __launch_bounds__(32) k_dma_wait2(DmaDev* d) {
     if (want == 0) return;
     const long long t0 = clock64();
     while ((int) (*(volatile unsigned*) &d->flag2 - want) < 0) {
-        if (clock64() - t0 > 4000000000LL) {
+        if (clock64() - t0 > g_dma_spin_budget) {   // guessed experts: the same silence, the same message
             atomicOr(&d->err, 2u);
+            printf("fnx: k_dma_wait2: guess %u never landed in %lld cycles (flag2 %u seq2 %u)\n",
+                   want, (long long) (clock64() - t0), *(volatile unsigned*) &d->flag2, *(volatile unsigned*) &d->seq2);
             break;
         }
     }
@@ -144,8 +163,10 @@ __global__ void __launch_bounds__(32) k_dma_wait_gu(DmaDev* d, int second) {
     const volatile unsigned* flag = second ? &d->flag2_gu : &d->flag_gu;
     const long long t0 = clock64();
     while ((int) (*flag - want) < 0) {
-        if (clock64() - t0 > 4000000000LL) {
+        if (clock64() - t0 > g_dma_spin_budget) {   // the gate|up halves: same stall, named separately (FNX_NOC_FILE split)
             atomicOr(&d->err, second ? 2u : 1u);
+            printf("fnx: k_dma_wait_gu: list %u (second %d) never landed in %lld cycles (gu_done[0] %u seq %u)\n",
+                   want, second, (long long) (clock64() - t0), *(volatile unsigned*) &d->gu_done[0], *(volatile unsigned*) &d->seq);
             break;
         }
     }
@@ -219,11 +240,19 @@ void dma_loop(DmaCard* c) {
     dma_pin(c->dev);
     unsigned last = 0, last2 = 0;
     auto idle_since = std::chrono::steady_clock::now();
+    const bool tr = dma_trace_on();
+    const auto t_zero = idle_since;
+    auto t_list = t_zero;   // when the last list was seen: the gap is what a stall looks like from this side
+    auto us_since = [&](const std::chrono::steady_clock::time_point& t) {
+        return (long long) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t).count();
+    };
+    if (tr) std::fprintf(stderr, "fnx: DMA trace: copier running on dev %d (+%lld ms)\n", c->dev, us_since(t_zero) / 1000);
     while (!c->stop.load(std::memory_order_relaxed)) {
         const unsigned s = c->box->seq;
         if (s == last) {
             if (const unsigned s2 = c->box2->seq; s2 != last2) {   // FNX_PREFETCH: guessed experts, after any missing ones
                 std::atomic_thread_fence(std::memory_order_acquire);
+                const auto t2 = std::chrono::steady_clock::now();
                 const int n2 = std::min(c->box2->n, DMA_MAX);
                 const size_t gb2 = c->box2->gu_bytes, db2 = c->box2->dn_bytes;
                 DmaEnt e2[DMA_MAX];
@@ -232,6 +261,7 @@ void dma_loop(DmaCard* c) {
                 cuStreamWriteValue32((CUstream) c->cs2, (CUdeviceptr) &reinterpret_cast<DmaDev*>(c->d)->flag2_gu, s2, 0);
                 for (int k = 0; k < n2; ++k) cudaMemcpyAsync(e2[k].dst_dn, e2[k].src_dn, db2, cudaMemcpyHostToDevice, c->cs2);
                 cuStreamWriteValue32((CUstream) c->cs2, (CUdeviceptr) &reinterpret_cast<DmaDev*>(c->d)->flag2, s2, 0);
+                if (tr) std::fprintf(stderr, "fnx: DMA trace: guess %u: %d experts, issued in %lld us\n", s2, n2, us_since(t2));
                 last2 = s2;
                 idle_since = std::chrono::steady_clock::now();
                 continue;
@@ -245,21 +275,77 @@ void dma_loop(DmaCard* c) {
             continue;
         }
         std::atomic_thread_fence(std::memory_order_acquire);
+        const auto t1 = std::chrono::steady_clock::now();
+        const long long gap_us = us_since(t_list);
+        t_list = t1;
         const int n = std::min(c->box->n, DMA_MAX);
         const size_t gb = c->box->gu_bytes, db = c->box->dn_bytes;
         DmaEnt e[DMA_MAX];
         for (int k = 0; k < n; ++k) e[k] = c->box->ent[k];
         DmaDev* dd = reinterpret_cast<DmaDev*>(c->d);
+        // FNX_HANDOFF_TRACE: which call is slow, and whether the loop's wall time is the calls at all. The line
+        // below has always said "issuing a list costs a window", and that has two very different causes: a submit
+        // the driver will not accept while the device is busy, versus this thread being off-CPU for a window. The
+        // first is fixed in the driver's question (flush, streams, ahead-of-window); the second is a Windows
+        // scheduling problem and no GPU change would touch it. sum vs the loop's own elapsed time tells them apart.
+        // In the printed indices, k < 1000 is the gate|up half and 1000 + k the down half; 1000 alone is flag_gu.
+        long long sum_c = 0, max_c = 0, sum_w = 0, max_w = 0;
+        int idx_c = -1, idx_w = -1;
+        const auto copy1 = [&](void* dst, const void* src, size_t bytes, int k) {
+            if (!tr) { cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, c->cs); return; }
+            const auto s0 = std::chrono::steady_clock::now();
+            cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, c->cs);
+            const long long dt = us_since(s0);
+            sum_c += dt;
+            if (dt > max_c) { max_c = dt; idx_c = k; }
+        };
+        const auto poke1 = [&](CUdeviceptr p, int k) {
+            if (!tr) { cuStreamWriteValue32((CUstream) c->cs, p, s, 0); return; }
+            const auto s0 = std::chrono::steady_clock::now();
+            cuStreamWriteValue32((CUstream) c->cs, p, s, 0);
+            const long long dt = us_since(s0);
+            sum_w += dt;
+            if (dt > max_w) { max_w = dt; idx_w = k; }
+        };
         for (int k = 0; k < n; ++k) {   // gate|up first, each part's landing in gu_done[k] (split 2)
-            cudaMemcpyAsync(e[k].dst_gu, e[k].src_gu, gb, cudaMemcpyHostToDevice, c->cs);
-            cuStreamWriteValue32((CUstream) c->cs, (CUdeviceptr) &dd->gu_done[k], s, 0);
+            copy1(e[k].dst_gu, e[k].src_gu, gb, k);
+            poke1((CUdeviceptr) &dd->gu_done[k], k);
         }
-        cuStreamWriteValue32((CUstream) c->cs, (CUdeviceptr) &dd->flag_gu, s, 0);
+        poke1((CUdeviceptr) &dd->flag_gu, 1000);
         for (int k = 0; k < n; ++k) {
-            cudaMemcpyAsync(e[k].dst_dn, e[k].src_dn, db, cudaMemcpyHostToDevice, c->cs);
-            cuStreamWriteValue32((CUstream) c->cs, (CUdeviceptr) &dd->dn_done[k], s, 0);
+            copy1(e[k].dst_dn, e[k].src_dn, db, 1000 + k);
+            poke1((CUdeviceptr) &dd->dn_done[k], 1000 + k);
         }
-        cuStreamWriteValue32((CUstream) c->cs, (CUdeviceptr) &reinterpret_cast<DmaDev*>(c->d)->flag, s, 0);
+        const CUresult rf = cuStreamWriteValue32((CUstream) c->cs, (CUdeviceptr) &reinterpret_cast<DmaDev*>(c->d)->flag, s, 0);
+        // FNX_DMA_FLUSH: does the batch need a push to be executed while the window's kernels are queued? The
+        // probe says no for one list and the engine says yes for every list, so this is the one variable left
+        // worth measuring there. 1 = wait for the batch (the copier becomes synchronous: correct, not pipelined),
+        // 2 = only a non-blocking query, which is what submits a WDDM batch without waiting for it.
+        long long fl_us = 0;
+        static const int flush = [] {
+            const char* e = std::getenv("FNX_DMA_FLUSH");
+            return e ? std::atoi(e) : 0;
+        }();
+        if (flush) {
+            const auto tf = std::chrono::steady_clock::now();
+            if (flush == 1) cuStreamSynchronize((CUstream) c->cs);
+            else if (flush == 2) cuStreamQuery((CUstream) c->cs);
+            else if (flush == 3) cuStreamQuery((CUstream) c->cs2);
+            fl_us = (long long) std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - tf).count();
+        }
+        // The lag, read from this side: after the flush, is the word in VRAM what we just wrote? A device read of
+        // 4 bytes would serialize the copier with the window, so it is only taken when the flush already did that.
+        unsigned fback = 0xffffffffu;
+        if (flush && tr) cuMemcpyDtoH(&fback, (CUdeviceptr) &dd->flag, 4);
+        if (tr) {   // gap: what the card's wait sees as a stall. issued: what this thread's calls cost. queue: whether the batch was even accepted
+            const char* const le = cudaGetErrorString(cudaGetLastError());   // the copies' and memops' return values are otherwise dropped
+            std::fprintf(stderr, "fnx: DMA trace: list %u: %d experts of %llu+%llu B, %lld ms after the last, issued in %lld us, calls %lld us (worst copy %lld us #%d, worst memop %lld us #%d), flush %d in %lld us, flag write %d, flag now %u, queue %s, last error %s\n",
+                         s, n, (unsigned long long) gb, (unsigned long long) db, gap_us / 1000, us_since(t1) - fl_us,
+                         sum_c + sum_w, max_c, idx_c, max_w, idx_w,
+                         flush, fl_us, (int) rf, fback,
+                         cudaGetErrorString(cudaStreamQuery(c->cs)), le);
+        }
         last = s;
         idle_since = std::chrono::steady_clock::now();
     }
@@ -290,6 +376,15 @@ void* p100_dma_start(int dev) {
     if (cudaStreamCreateWithFlags(&c->fs, cudaStreamNonBlocking) != cudaSuccess)
         throw std::runtime_error(std::string("FNX_PF_REFILL: ") + cudaGetErrorString(cudaGetLastError()));
     for (auto& l : c->landed) l.store(0);
+    // FNX_SPIN_TIMEOUT_CYC: how long a wait gives the host thread before it says it is gone. The default is the
+    // engine's 4e9 cycles (~2 s here), which is what makes one stalled hand-off cost 82 s a round; a smaller
+    // one reads the same stall in milliseconds. Set once: the kernels read it at run time, it is not a graph argument.
+    long long spin_budget = 4000000000LL;
+    if (const char* e = std::getenv("FNX_SPIN_TIMEOUT_CYC")) spin_budget = std::strtoll(e, nullptr, 10);
+    if (cudaMemcpyToSymbol(g_dma_spin_budget, &spin_budget, sizeof spin_budget) != cudaSuccess)
+        std::fprintf(stderr, "fnx: FNX_SPIN_TIMEOUT_CYC: the waits keep their 4e9-cycle budget\n");
+    else if (dma_trace_on())
+        std::fprintf(stderr, "fnx: DMA trace: the waits will give up after %lld cycles\n", spin_budget);
     c->th = std::thread(dma_loop, c);
     return c;
 }
