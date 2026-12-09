@@ -1,5 +1,8 @@
 # Scream-1070: Qwen4-35B-A3B on a GeForce 10-series card, Windows
 
+Published as [Keoian/qwen4-gtx-pascal-windows](https://github.com/Keoian/qwen4-gtx-pascal-windows); the working
+title in these docs and in the design notes remains **Scream-1070**.
+
 The Windows port of [Scream-P100](https://github.com/Keoian/Scream-P100) (itself the all-cards split engine from
 Strata/sFNX, Megla123's Qwen4 branch) for 10-series Pascal cards — the GTX 1070 this port is developed on, and
 every 1050/1050 Ti/1060/1070/1080/1080 Ti, plus the sm_60 Tesla P40/P100 path that shares the codebase. One card,
