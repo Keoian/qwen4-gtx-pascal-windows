@@ -2,9 +2,15 @@
 # The engine times each request itself (the DONE line carries prompt_ms/decode_ms), so raw token ids are fine:
 # the work a window does depends on the row count, not the values. Greedy (temperature=0) both requests:
 # a 16-token warm-up first (clocks, any lazy capture), then the bench: a 512-id prompt, 128 tokens written.
+#
+# -Dma defaults to 0 — the interim path that actually serves (8.9 tok/s, docs/WINDOWS.md's gate table). With -Dma 1
+# the window stalls on the per-layer k_dma_wait and every number is the timeout, not the model; that switch is the
+# A/B the hand-off work uses, not the baseline. -Ctx is capped by VRAM: 4096 is what an 8 GB card holds alongside
+# the arenas, so the plan's 32K figure is not reachable here yet and the baseline records what this box runs.
+param([int]$Dma = 0, [int]$Ctx = 4096, [string]$Tag = '')
 $ErrorActionPreference = 'Stop'
 $env:FNX_CPU_EXPERTS = '1'
-$env:FNX_P100_DMA = '1'
+$env:FNX_P100_DMA = "$Dma"
 $env:FNX_P100_ATTN_DEC = '1'
 $env:FNX_SH_IN = '0'
 $env:FNX_ARENA_RESERVE_MIB = '256'
