@@ -101,7 +101,7 @@ output are in `%TEMP%\opencode\`. Where a gate below cites evidence, that is whe
 | Engine serves a request on one card (R1) | **green** — Q2_K_XL loaded (553.8 s cold, 187.3 s warm), `READY 4096`, prompt + generations, MTP drafting engaged (`first_light\`, `dma0\`) |
 | mmap shim on 24 GB+ shards (R3) | **green** — 16.16 GB shard read at 0.92-1.03 GB/s through the page-cache path, the 11.5 GB engram locked in RAM in 18.7 s |
 | CUDA graphs under WDDM (R2) | **partly** — warm-up and GEN windows capture and run, no capture failure, `launch 0.2 ms` a round. Formally open until the speed work closes it |
-| The decode path is not stalled | **open — this is the blocker, and its size is now measured.** One `k_dma_wait` times out per layer (40 × the 4e9-cycle budget ≈ 81.6 s), so `FNX_P100_DMA=1` runs at 0.0 tok/s; the kernel-copy path (`FNX_P100_DMA=0`, `scripts\win\dma0.ps1`) serves at **8.9 tok/s**. Measured, not guessed: the copier runs and **its calls are accepted in microseconds** (per-call breakdown, `FNX_HANDOFF_TRACE`); the bus is not the excuse (the ~270 MB a token actually stages needs 29-36 ms of it, against a 49 ms round); and the channel **is** answered to a 1-2 list lag while the device has nothing else to run, going to ~14 lists behind only once the real `gu`/`down` kernels are in the window. So the missing service is caused by the round's own kernels, and **a fix is worth 8.9 → ~20 tok/s** — the same ceiling those kernels set, which is why Phase 4 is now the first move. See "What fixing the hand-off can buy" |
+| The decode path is not stalled | **open — this is the blocker.** One `k_dma_wait` times out per layer (40 × the 4e9-cycle budget ≈ 81.6 s), so `FNX_P100_DMA=1` runs at 0.0 tok/s; the interim path (`FNX_P100_DMA=0`, `scripts\win\dma0.ps1`) serves at **8.9 tok/s**. **Re-assessed 2026-12-09 (see the Ledger at the top of the plan/hand-off, the single source of truth):** the earlier claim "a fix is worth 8.9 → ~20 tok/s because the FFN is the 12 GB/s wall, so Phase 4 is first" is **withdrawn**. `scripts\win\probe_ffn.cu` measures the real FFN kernels at **~70 GB/s standalone**; the profile's 12 GB/s was **copy-kernel contention miscounted into the FFN buckets** (buckets are wall spans between window-stream stamps). The real interim wall is the copy mechanism (`p100_cache_copy` 0.9 GB/s vs `cudaMemcpyAsync` 12.8 GB/s, which overlaps compute), and the DMA=1 no-service does **not** reproduce in any isolated test (S1-S12, `--interleave`, `--selflock` all clean; emulated-memop self-lock rejected) — it is **emergent to the full engine**. Next instrument is in-engine: a real-stream account + a globaltimer build. Two bounded wins banked regardless: interim `p100_cache_copy`→`cudaMemcpyAsync`, and the memop→copy doorbell (3.7x on the primitive) |
 | Baseline bench vs the Tiel tuned bar (~40 tok/s writing, ~630-700 prompt reading) | **not run** — `scripts\win\bench.ps1` exists, has never been run, and as written uses `FNX_P100_DMA=1`, which stalls |
 | Tier 1 tricks (multi-token AVX2 dots, HFMA2 Split-K attention, fused Qwen4 experts) | pending — zzzprojectpage's kernels, plus the sm_61 pack below |
 
@@ -216,6 +216,16 @@ worth keeping for that reason alone. (2) Nothing on an `NCARD=1` build uses `cuS
 such site is `#if NCARD == 2`), so there is no working memop user here to compare the failing one against.
 
 ## What fixing the hand-off can buy (the bytes per token)
+
+> **⚠ Under reassessment (2026-12-09 ~01:20).** The FFN ceilings in this section (~12 GB/s, and the ~20 tok/s that
+> follows from them) were derived from the engine's profile buckets, which are **wall-clock spans between window-stream
+> stamps** and were shown to count other streams' **copy-kernel** work into `gu`/`down`. The real FFN kernels measure
+> **~70 GB/s standalone** (`scripts/win/probe_ffn.cu`); the copy path is the actual interim wall. Keep the *staged-bytes*
+> measurements here (~270 MB/token PCIe, protocol-served-correctly findings) — those hold — but do **not** quote the FFN
+> rates or any ceiling until the `.108` round-account rewrites this section. The settled/open/dead summary is the Ledger
+> at the top of the plan/hand-off.
+
+
 
 `scripts\win\probe_starve.cu bw` measures the bus this design would live or die on, in the engine's own chunk
 shapes (512 MiB streamed, a page-locked source larger than any cache, so it reads RAM and not a cache):
