@@ -278,6 +278,80 @@ void test_kernels(bool through_pool) {
                 "%ld runs past fp16's range by the oracle\n", through_pool ? ", through the pool" : "", rows, refs);
 }
 
+// FNX_ROWS_F32 (WP13): the IQ3 references (cpu_experts.cpp) — the card's IQ3_XXS gate|up / IQ3_S / IQ4_XS
+// down rows in both arithmetics. What is checked here (the bit-cross-check against the card itself is
+// cpu_exact_gpu_test.cu, which needs a GPU and is not a ctest member):
+//   1. the contract's premise: exact_ok excludes the three types (the mirror claims no exactness it cannot
+//      deliver — the AVX2 IQ3 kernels are 4a's work), so FNX_ROWS_F32 cannot desync the exact path;
+//   2. both regimes run, are finite and deterministic, and differ (the flag is not wired to nothing);
+//   3. the decode's values: the reference against ggml's dequantize (decode_row — the CPU fp32 path's
+//      reader) times x in fp32 — the same values in a different order and rounding, so a small relative
+//      difference; a wrong grid index, sign bit or scale would be O(1).
+void test_iq3_refs() {
+    CHECK(!exact_ok(T_IQ3_XXS, T_IQ3_S), "exact_ok must not claim IQ3_XXS gu / IQ3_S down");
+    CHECK(!exact_ok(T_IQ3_XXS, T_IQ4_XS), "exact_ok must not claim IQ3_XXS gu / IQ4_XS down");
+    CHECK(!exact_ok(T_IQ3_XXS, T_Q4_K) && !exact_ok(T_IQ3_XXS, T_Q5_K), "exact_ok must not claim IQ3_XXS gu");
+    CHECK(!exact_ok(T_Q4_K, T_IQ3_S) && !exact_ok(T_Q4_K, T_IQ4_XS) && !exact_ok(T_Q5_K, T_IQ3_S) && !exact_ok(T_Q5_K, T_IQ4_XS),
+          "exact_ok must not claim IQ3 down");
+    std::mt19937_64 rng(20261209);
+    // a valid row: every byte random, each 256-value block's d a finite non-zero fp16 in [2^-10, 2^-4]
+    // (the decode's scale; a zero/subnormal d would make the decode check meaningless). The d range keeps
+    // IQ4_XS's decoded weights (kvalues x dd, dd = d*(ls-32)) below ~250, so with the x below the card's
+    // fp16 chains stay finite — the fp16 regime's inf/NaN behaviour (opposite-sign chains folding to a
+    // NaN) is the covered types' wide-range test's business, not this decode check's.
+    auto fill = [&](uint32_t ty, std::vector<uint8_t>& v) {
+        const size_t bb = ty == T_IQ3_XXS ? 98 : ty == T_IQ3_S ? 110 : 136;
+        for (size_t b = 0; b < v.size() / bb; ++b) {
+            uint8_t* p = v.data() + b * bb;
+            for (size_t i = 0; i < bb; ++i) p[i] = (uint8_t) rng();
+            const uint16_t dh = (uint16_t) (((5 + rng() % 7) << 10) | (rng() & 1023u));
+            std::memcpy(p, &dh, 2);
+        }
+    };
+    long n_checked = 0;
+    for (uint32_t ty : {T_IQ3_XXS, T_IQ3_S, T_IQ4_XS}) {
+        const bool gu = ty == T_IQ3_XXS;
+        const int n = gu ? 2048 : 512;   // this model's gu row (N) and down row (ffs a card)
+        const int lanes_max = gu ? 8 : 2;
+        std::vector<uint8_t> row(size_t(16) * n / 256 * (ty == T_IQ3_XXS ? 98 : ty == T_IQ3_S ? 110 : 136));
+        fill(ty, row);
+        std::vector<uint16_t> x16(size_t(4) * n);
+        // model-like activations: normal-mode halves 2^-9 .. ~1, both signs. NOT rnd_half: its one-in-eight
+        // fully random mode reaches +-65504, and a 62 x 65504 product overflows the card's fp16 chains —
+        // opposite-sign infinities folding to a NaN in `half_f(lo) + half_f(hi)` is the covered types'
+        // wide-range test's business (its same32 tolerates NaN == NaN), not this decode check's.
+        for (auto& v : x16) v = (uint16_t) (((6 + rng() % 9) << 10) | (rng() & 1023u)) | ((rng() & 1u) << 15);
+        std::vector<float> xf(x16.size()), dec(n);
+        f16_to_f32(x16.data(), xf.data(), xf.size());
+        decode_row(ty, row.data(), n, dec.data());
+        const float ggml = dot(dec.data(), xf.data(), n);
+        double abs_sum = 0;   // the scale a wrong decode (a wrong sign bit, grid index or scale) shows up at
+        for (int i = 0; i < n; ++i) abs_sum += std::fabs((double) dec[i] * xf[i]);
+        for (int lanes : {1, 2, 4, 8}) {
+            if (lanes > lanes_max) continue;
+            float a = gu ? gu_row_card_ref(ty, row.data(), n, x16.data(), lanes, true)
+                         : dn_row_card_ref(ty, row.data(), n, x16.data(), lanes, true);
+            const float a2 = gu ? gu_row_card_ref(ty, row.data(), n, x16.data(), lanes, true)
+                                : dn_row_card_ref(ty, row.data(), n, x16.data(), lanes, true);
+            const float b = gu ? gu_row_card_ref(ty, row.data(), n, x16.data(), lanes, false)
+                               : dn_row_card_ref(ty, row.data(), n, x16.data(), lanes, false);
+            CHECK(std::isfinite(a) && std::isfinite(b), "%s lanes %d: a regime not finite (%.9g / %.9g)", type_name(ty), lanes, a, b);
+            CHECK(same32(a, a2), "%s lanes %d: not deterministic", type_name(ty), lanes);
+            CHECK(!same32(a, b), "%s lanes %d: the regimes give the same bits — the flag would be a no-op", type_name(ty), lanes);
+            // the decode's values: the fp32 regime against ggml's dequantize times x — the same values in
+            // a different order and rounding (the fp32 accumulation's ~1e-4 of the term scale; IQ4_XS's card
+            // weights carry finish_s' two fp16 roundings, ~1e-3 of it, cancelling over the row). A wrong
+            // grid index, sign bit or scale deviates at the term scale itself — 1% separates them.
+            const double rel = std::fabs((double) a - ggml) / std::fmax(1e-30, abs_sum);
+            CHECK(rel <= 0.01, "%s lanes %d: %.9g against ggml's %.9g (%.3e of the term scale > 1e-2): the decode or the chain is wrong",
+                  type_name(ty), lanes, a, ggml, rel);
+            ++n_checked;
+        }
+    }
+    std::printf("iq3 refs: %ld row sums (IQ3_XXS gu 1/2/4/8 lanes, IQ3_S/IQ4_XS down 1/2) in both regimes: finite, deterministic, "
+                "regimes differ, and the fp32 regime within 1%% of ggml's dequantize's term scale; exact_ok excludes the three types\n", n_checked);
+}
+
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 int bench(int nt, int threads, int reps) {
@@ -387,6 +461,7 @@ int main(int argc, char** argv) {
     test_fma16z(n);
     test_kernels(false);
     test_kernels(true);
+    test_iq3_refs();
     std::printf(fails ? "cpu_exact_test: %d FAILED\n" : "cpu_exact_test: all passed\n", fails);
     return fails ? 1 : 0;
 }

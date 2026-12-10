@@ -28,7 +28,7 @@ template <int TY> inline constexpr int kGrW = (kGrBytes<TY> + 3) / 4;
 #ifndef FNX_ROW_G
 #define FNX_ROW_G 2
 #endif
-template <int TY> inline constexpr int kRowG = TY == 20 || TY == 2 || TY == 7 || TY == 8 || TY == 40 ? 1 : FNX_ROW_G;       // lanes per row: a gate|up row is long, a down row short
+template <int TY> inline constexpr int kRowG = TY == 20 || TY == 2 || TY == 7 || TY == 8 || TY == 40 ? 1 : FNX_ROW_G;       // lanes per row: a gate|up row is long, a down row short. IQ3_XXS (18) also takes FNX_ROWS_GU_G's 4 or 8 at run time (rows_launch, WP10); this stays the compile-time default
 inline constexpr int kRowT = 256;
 
 template <int P, int NW>
@@ -187,8 +187,12 @@ struct RowArgs {
 };
 
 // one run of the row: its 32 weights, then each token's sum. On the IQ gate|up types the products stay on the grid's small integers and the
-// run's scale goes once on each sum: 16 multiplies a run fewer, and an FP16 sum of 16 products keeps its bits as well as the scaled ones
-template <int TY, int TT, int IB>
+// run's scale goes once on each sum: 16 multiplies a run fewer, and an FP16 sum of 16 products keeps its bits as well as the scaled ones.
+// F32 (WP13's FNX_ROWS_F32, TY 18/21/23 only): the token path accumulates in fp32 instead of GP104's slow FP16 HFMA2 pipe —
+// the same decoded fp16 weights and the same x, unpacked to fp32 (exact), two chains as the half2 lanes are (fx the even values,
+// fy the odd ones), one __fmaf_rn a step (an exact product, rounded once to fp32 instead of to fp16), the run's scale once on the
+// sum exactly as the chains' path does. The bits change (more accurately); rows_launch picks the instantiation.
+template <int TY, int TT, int IB, bool F32 = false>
 __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uint4* tab, const Tabs& t, const int run, const uint4* const (&xp)[TT], const int n,
                                         float (&s)[TT]) {
     uint32_t rw[RunWords<TY>::n];
@@ -254,6 +258,35 @@ __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uin
                 o[j] = make_uint4(gv[j].x ^ sg.x, gv[j].y ^ sg.y, gv[j].z ^ sg.z, gv[j].w ^ sg.w);
             }
         }
+        if constexpr (F32) {
+            static_assert(TY == 18 || TY == 21, "FNX_ROWS_F32's fp32 dot: the single-scale IQ3 types only");
+            // FNX_ROWS_F32 (WP13): fp32 accumulation — two chains as the half2 lanes are (fx the even values,
+            // fy the odd ones), one __fmaf_rn a step, the run's scale once on the sum. The decode above is the
+            // chains' path's: o holds the same fp16 values, d0 the same fp32 scale. The pinned ops (no
+            // contraction anywhere) are what the CPU mirror's references reproduce (cpu_experts.cpp, f32dot).
+#pragma unroll
+            for (int k = 0; k < TT; ++k) {
+                if (k >= n) continue;
+                float fx = 0.0f, fy = 0.0f;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint4 x = __ldg(xp[k] + 4 * run + q);
+                    const float2 w0 = __half22float2(as_half2(o[q].x)), w1 = __half22float2(as_half2(o[q].y)),
+                                 w2 = __half22float2(as_half2(o[q].z)), w3 = __half22float2(as_half2(o[q].w));
+                    const float2 u0 = __half22float2(as_half2(x.x)), u1 = __half22float2(as_half2(x.y)),
+                                 u2 = __half22float2(as_half2(x.z)), u3 = __half22float2(as_half2(x.w));
+                    fx = __fmaf_rn(w0.x, u0.x, fx);
+                    fy = __fmaf_rn(w0.y, u0.y, fy);
+                    fx = __fmaf_rn(w1.x, u1.x, fx);
+                    fy = __fmaf_rn(w1.y, u1.y, fy);
+                    fx = __fmaf_rn(w2.x, u2.x, fx);
+                    fy = __fmaf_rn(w2.y, u2.y, fy);
+                    fx = __fmaf_rn(w3.x, u3.x, fx);
+                    fy = __fmaf_rn(w3.y, u3.y, fy);
+                }
+                s[k] = __fmaf_rn(d0, fx + fy, s[k]);
+            }
+        } else {
 #pragma unroll
         for (int k = 0; k < TT; ++k) {
             if (k >= n) continue;
@@ -284,9 +317,39 @@ __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uin
             if constexpr (TY == 22 || TY == 29) s[k] += a + d1 * (f.x + f.y);
             else s[k] += d0 * (f.x + f.y);
         }
+        }
     } else {
         uint4 o[4];
         finish_s<TY>(tab, t, rw, o);
+        if constexpr (F32) {
+            static_assert(TY == 23, "FNX_ROWS_F32's fp32 dot: IQ4_XS only on the finish_s path");
+            // FNX_ROWS_F32 (WP13): fp32 accumulation, two chains as the half2 lanes are, one __fmaf_rn a
+            // step. finish_s above already baked the run's scale into the fp16 weights (o holds the same
+            // values the chains below multiplied), so the sum takes no scale — and the ops are pinned, what
+            // the CPU mirror's references reproduce (cpu_experts.cpp, f32dot).
+#pragma unroll
+            for (int k = 0; k < TT; ++k) {
+                if (k >= n) continue;
+                float fx = 0.0f, fy = 0.0f;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint4 x = __ldg(xp[k] + 4 * run + q);
+                    const float2 w0 = __half22float2(as_half2(o[q].x)), w1 = __half22float2(as_half2(o[q].y)),
+                                 w2 = __half22float2(as_half2(o[q].z)), w3 = __half22float2(as_half2(o[q].w));
+                    const float2 u0 = __half22float2(as_half2(x.x)), u1 = __half22float2(as_half2(x.y)),
+                                 u2 = __half22float2(as_half2(x.z)), u3 = __half22float2(as_half2(x.w));
+                    fx = __fmaf_rn(w0.x, u0.x, fx);
+                    fy = __fmaf_rn(w0.y, u0.y, fy);
+                    fx = __fmaf_rn(w1.x, u1.x, fx);
+                    fy = __fmaf_rn(w1.y, u1.y, fy);
+                    fx = __fmaf_rn(w2.x, u2.x, fx);
+                    fy = __fmaf_rn(w2.y, u2.y, fy);
+                    fx = __fmaf_rn(w3.x, u3.x, fx);
+                    fy = __fmaf_rn(w3.y, u3.y, fy);
+                }
+                s[k] += fx + fy;
+            }
+        } else {
 #pragma unroll
         for (int k = 0; k < TT; ++k) {
             if (k >= n) continue;
@@ -301,10 +364,11 @@ __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uin
             }
             fold_one(h, s[k]);
         }
+        }
     }
 }
 
-template <int TY, int TT, int BT, int G>
+template <int TY, int TT, int BT, int G, bool F32 = false>
 __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
     constexpr int RUNS = kRunsGr<TY>, GB = kGrBytes<TY>;
     extern __shared__ uint4 tab[];
@@ -382,19 +446,19 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
             group_load<TY>(rowp + off_b, int(a.row_bytes) - off_b, W, a.ldcg != 0);
             const int r0 = g * RUNS;
             if constexpr (RUNS == 8) {
-                row_run<TY, TT, 0>(W, tab, t, r0, xp, n, s);
-                row_run<TY, TT, 1>(W, tab, t, r0 + 1, xp, n, s);
-                row_run<TY, TT, 2>(W, tab, t, r0 + 2, xp, n, s);
-                row_run<TY, TT, 3>(W, tab, t, r0 + 3, xp, n, s);
-                row_run<TY, TT, 4>(W, tab, t, r0 + 4, xp, n, s);
-                row_run<TY, TT, 5>(W, tab, t, r0 + 5, xp, n, s);
-                row_run<TY, TT, 6>(W, tab, t, r0 + 6, xp, n, s);
-                row_run<TY, TT, 7>(W, tab, t, r0 + 7, xp, n, s);
+                row_run<TY, TT, 0, F32>(W, tab, t, r0, xp, n, s);
+                row_run<TY, TT, 1, F32>(W, tab, t, r0 + 1, xp, n, s);
+                row_run<TY, TT, 2, F32>(W, tab, t, r0 + 2, xp, n, s);
+                row_run<TY, TT, 3, F32>(W, tab, t, r0 + 3, xp, n, s);
+                row_run<TY, TT, 4, F32>(W, tab, t, r0 + 4, xp, n, s);
+                row_run<TY, TT, 5, F32>(W, tab, t, r0 + 5, xp, n, s);
+                row_run<TY, TT, 6, F32>(W, tab, t, r0 + 6, xp, n, s);
+                row_run<TY, TT, 7, F32>(W, tab, t, r0 + 7, xp, n, s);
             } else {
-                row_run<TY, TT, 0>(W, tab, t, r0, xp, n, s);
-                row_run<TY, TT, 1>(W, tab, t, r0 + 1, xp, n, s);
-                if (r0 + 2 < nruns) row_run<TY, TT, 2>(W, tab, t, r0 + 2, xp, n, s);
-                if (r0 + 3 < nruns) row_run<TY, TT, 3>(W, tab, t, r0 + 3, xp, n, s);
+                row_run<TY, TT, 0, F32>(W, tab, t, r0, xp, n, s);
+                row_run<TY, TT, 1, F32>(W, tab, t, r0 + 1, xp, n, s);
+                if (r0 + 2 < nruns) row_run<TY, TT, 2, F32>(W, tab, t, r0 + 2, xp, n, s);
+                if (r0 + 3 < nruns) row_run<TY, TT, 3, F32>(W, tab, t, r0 + 3, xp, n, s);
             }
         }
     }
@@ -412,18 +476,18 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
     if (a.kt && tid == 0) atomicMax(&a.kt[1], kt_now());   // FNX_KTIME: the true wall ends here (blocks that returned above exited earlier)
 }
 
-template <int TY, int BT, int G = kRowG<TY>>
+template <int TY, int BT, int G = kRowG<TY>, bool F32 = false>
 void rows_launch_bt(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
     constexpr size_t smem = size_t(TabU<TY>::n) * 16;
     const dim3 grid((a.N + BT / G - 1) / (BT / G), njobs_cap + a.tk_n);
-    if (T <= 1) k_moe_rows<TY, 1, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T == 2) k_moe_rows<TY, 2, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T == 3) k_moe_rows<TY, 3, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T == 4) k_moe_rows<TY, 4, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T <= 6) k_moe_rows<TY, 6, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T <= 8) k_moe_rows<TY, 8, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T <= 12) k_moe_rows<TY, 12, BT, G><<<grid, BT, smem, s>>>(a);
-    else k_moe_rows<TY, 16, BT, G><<<grid, BT, smem, s>>>(a);
+    if (T <= 1) k_moe_rows<TY, 1, BT, G, F32><<<grid, BT, smem, s>>>(a);
+    else if (T == 2) k_moe_rows<TY, 2, BT, G, F32><<<grid, BT, smem, s>>>(a);
+    else if (T == 3) k_moe_rows<TY, 3, BT, G, F32><<<grid, BT, smem, s>>>(a);
+    else if (T == 4) k_moe_rows<TY, 4, BT, G, F32><<<grid, BT, smem, s>>>(a);
+    else if (T <= 6) k_moe_rows<TY, 6, BT, G, F32><<<grid, BT, smem, s>>>(a);
+    else if (T <= 8) k_moe_rows<TY, 8, BT, G, F32><<<grid, BT, smem, s>>>(a);
+    else if (T <= 12) k_moe_rows<TY, 12, BT, G, F32><<<grid, BT, smem, s>>>(a);
+    else k_moe_rows<TY, 16, BT, G, F32><<<grid, BT, smem, s>>>(a);
 }
 
 // FNX_ROWS_BT (phases 0 and 1) and FNX_ROWS_BT2 (phase 2, the experts copied in after the wait): threads a block, 256 (the
@@ -857,6 +921,49 @@ inline int rows_g1() {
     return v;
 }
 
+// FNX_ROWS_GU_G (WP10, 9 Dec 2026): 4 gives the IQ3_XXS gate|up rows (TY 18) 4 lanes a row; 0 (the default)
+// keeps kRowG's lanes; 8 gives 8.
+// WP5's sweep: the standalone gu went 66.7 → 104.5-106.3 GB/s at G=4 and 99.6-128.1 at G=8 (grid fill: 64 →
+// 128/256 blocks on 15 SMs, regs and occupancy unchanged), while the down rows (ngr=2) are optimal at G=2 and stay so.
+// Every phase takes the override (the FNX_ROWS_P2_G1 principle below): a copied-in expert's rows must add their parts in
+// the order a resident one's does, or what is lent would change the values. G changes the shuffle-add order, so the output
+// bits — and potentially the greedy text — can change; WP22's re-gate on the fixed engine: the full stack (this knob
+// at 4 + FNX_ROWS_F32=1 + the PF pair) PASS 96.90% top-1 with the best KL of the eight configs (logs/wp22-run/table.md).
+inline int rows_gu_g() {
+    static const int v = [] {
+        const char* e = std::getenv("FNX_ROWS_GU_G");
+        const int g = e ? std::atoi(e) : 0;
+        if (g != 0 && g != 4 && g != 8) throw std::runtime_error("FNX_ROWS_GU_G: 0 (kRowG's lanes), 4 or 8 lanes a gate|up row");
+        return g;
+    }();
+    return v;
+}
+
+// FNX_ROWS_F32 (WP13, 9 Dec 2026): 1 = the IQ3 row types' token dot (TY 18 IQ3_XXS gate|up, 21 IQ3_S and
+// 23 IQ4_XS down — this model's experts, and no other type's) accumulates in fp32 instead of on GP104's
+// slow FP16 HFMA2 pipe: WP8 S9 measured the HFMA2 chain as the whole 0.37 ms of the 0.452 ms T=1 launch
+// (the weights+decode floor under it: 0.081 ms), and the fp32-accumulate dot (row_run's F32 path) leaves
+// the kernel at that floor. The bits change — more accurately (an exact fp16 x fp16 product rounded once
+// to fp32 a step, instead of rounded to fp16 every step): the off-value 0 launches the pre-WP13
+// instantiations and gives the pre-WP13 bits. WP22's re-gate on the fixed engine: the decode side PASSes
+// and the full stack (this + FNX_ROWS_GU_G=4 + the PF pair) is the gate's best-KL config at 96.90% top-1
+// (logs/wp22-run/table.md). It composes with FNX_ROWS_GU_G (WP10:
+// lanes) and FNX_ROWS_BT/BT2 (blocks); every phase takes it (the FNX_ROWS_P2_G1 principle: a copied-in
+// expert's rows add their parts exactly as a resident one's, or the values would depend on cache
+// residency). The FNX_NOC_FILE g2 path keeps the HFMA2 dot (it picks its own lanes; the env is unset in
+// every script). The CPU mirror's references (cpu_experts.cpp's gu_row_card_ref/dn_row_card_ref, their
+// f32dot parameter) model both regimes for these types; exact_ok still excludes them (no AVX2 kernels —
+// that is 4a's work), so the engine's FNX_CPU_EXACT fallback for this model is unchanged.
+inline int rows_f32() {
+    static const int v = [] {
+        const char* e = std::getenv("FNX_ROWS_F32");
+        const int f = e ? std::atoi(e) : 0;
+        if (f != 0 && f != 1) throw std::runtime_error("FNX_ROWS_F32: 0 (the pre-WP13 bits) or 1 (fp32 accumulation)");
+        return f;
+    }();
+    return v;
+}
+
 template <int TY>
 void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
     if (std::getenv("FNX_ROWS_W_LOG")) {   // which launches take FNX_ROWS_W (once a type and size)
@@ -916,6 +1023,29 @@ void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
         }
     }
     const int bt = a.phase == 2 ? bt2 : bt1;
+    // FNX_ROWS_F32 (WP13): the IQ3 row types take the fp32-accumulate dot when asked (any phase; the
+    // reader's note). Lanes compose with FNX_ROWS_GU_G below (WP10) and the blocks with FNX_ROWS_BT/BT2;
+    // with the flag at 0 the launches below are the ones as before.
+    if constexpr (TY == 18 || TY == 21 || TY == 23) {
+        if (rows_f32()) {
+            const int gu_g = TY == 18 ? rows_gu_g() : 0;
+            const int g = gu_g > 2 ? gu_g : kRowG<TY>;
+            if (bt == 64) { if (g == 4) rows_launch_bt<TY, 64, 4, true>(a, T, njobs_cap, s); else if (g == 8) rows_launch_bt<TY, 64, 8, true>(a, T, njobs_cap, s); else rows_launch_bt<TY, 64, 2, true>(a, T, njobs_cap, s); }
+            else if (bt == 128) { if (g == 4) rows_launch_bt<TY, 128, 4, true>(a, T, njobs_cap, s); else if (g == 8) rows_launch_bt<TY, 128, 8, true>(a, T, njobs_cap, s); else rows_launch_bt<TY, 128, 2, true>(a, T, njobs_cap, s); }
+            else { if (g == 4) rows_launch_bt<TY, 256, 4, true>(a, T, njobs_cap, s); else if (g == 8) rows_launch_bt<TY, 256, 8, true>(a, T, njobs_cap, s); else rows_launch_bt<TY, 256, 2, true>(a, T, njobs_cap, s); }
+            return;
+        }
+    }
+    // FNX_ROWS_GU_G (WP10): the IQ3_XXS gate|up rows take 4 or 8 lanes a row when asked (any phase; the reader's note), every
+    // other type keeps kRowG's. The instantiations are new; with the knob at 0 the launches below are the ones as before.
+    if constexpr (TY == 18) {
+        if (const int g = rows_gu_g(); g > 2) {
+            if (bt == 64) { if (g == 4) rows_launch_bt<TY, 64, 4>(a, T, njobs_cap, s); else rows_launch_bt<TY, 64, 8>(a, T, njobs_cap, s); }
+            else if (bt == 128) { if (g == 4) rows_launch_bt<TY, 128, 4>(a, T, njobs_cap, s); else rows_launch_bt<TY, 128, 8>(a, T, njobs_cap, s); }
+            else { if (g == 4) rows_launch_bt<TY, 256, 4>(a, T, njobs_cap, s); else rows_launch_bt<TY, 256, 8>(a, T, njobs_cap, s); }
+            return;
+        }
+    }
     if (bt == 64) rows_launch_bt<TY, 64>(a, T, njobs_cap, s);
     else if (bt == 128) rows_launch_bt<TY, 128>(a, T, njobs_cap, s);
     else rows_launch_bt<TY, 256>(a, T, njobs_cap, s);

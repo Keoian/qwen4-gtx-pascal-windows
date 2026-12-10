@@ -60,14 +60,26 @@ struct Work {
 // as the warp's xor shuffles do. A product of two fp16 values is exact in fp32; each fp16 FMA is the fp32 sum rounded to odd and
 // then to fp16, which is the correctly rounded result (24 bits >= 11 + 2). The SwiGLU between gate|up and down is not done here:
 // the card's (__expf and the division under --use_fast_math) cannot be reproduced on a CPU, so the card computes it (p100_cpu.cuh).
-bool exact_ok(uint32_t gu_type, uint32_t dn_type);   // gate|up Q4_K or Q5_K, down IQ4_NL, Q5_1 or Q8_0
+//
+// FNX_ROWS_F32 (WP13, 9 Dec 2026): the card's IQ3 row types (IQ3_XXS gate|up, IQ3_S/IQ4_XS down — Qwen4-35B-A3B's experts) have
+// a second arithmetic: with FNX_ROWS_F32=1 the card's row kernels accumulate the run's dot in fp32 (the same decoded fp16
+// weights and x, unpacked exactly; two fp32 chains as the half2 lanes are — the even values, the odd ones — one fused fp32
+// multiply-add a step; the run's scale once on the sum: IQ3_XXS/IQ3_S multiply the sum by the run's fp32 scale, IQ4_XS has
+// its scale baked into the fp16 weights by the decode; the row's parts add as ever, by the xor shuffles). gu_row_card_ref and
+// dn_row_card_ref model both regimes for these types through their `f32dot` parameter (false = the fp16 chains, as ever), and
+// exact_ok still EXCLUDES them: the AVX2 exact kernels for IQ3 decoding do not exist yet (4a's work, HANDOFF-FNX_CPU_EXACT.md
+// "Left"), so the engine's FNX_CPU_EXACT fallback for this model is unchanged — the references are the specification and the
+// cross-check target (cpu_exact_gpu_test), not yet the pool's product.
+bool exact_ok(uint32_t gu_type, uint32_t dn_type);   // gate|up Q4_K or Q5_K, down IQ4_NL, Q5_1 or Q8_0 (never the IQ3 types — above)
 // the oracle, on the integers (no floating point): IEEE binary16 fma and round-from-fp32, to nearest, ties to even
 uint16_t f16_fma_ref(uint16_t a, uint16_t b, uint16_t c);
 uint16_t f16_from_f32_ref(float f);
 float f16_to_f32(uint16_t h);
-// the card's sum of one row with the oracle's steps: gate|up (Q4_K/Q5_K, n values, `lanes` parts) times x; down times h (fp16 values)
-float gu_row_card_ref(uint32_t type, const uint8_t* row, int n, const uint16_t* x, int lanes);
-float dn_row_card_ref(uint32_t type, const uint8_t* row, int n, const uint16_t* h);
+// the card's sum of one row with the oracle's steps: gate|up (Q4_K/Q5_K, or IQ3_XXS under FNX_ROWS_F32's regimes, n values,
+// `lanes` parts) times x; down times h (fp16 values). `f32dot`: the card under FNX_ROWS_F32=1 (fp32 accumulation, above) —
+// for the IQ3 types only; the covered types' rows are the same either way (their card path does not read the flag).
+float gu_row_card_ref(uint32_t type, const uint8_t* row, int n, const uint16_t* x, int lanes, bool f32dot = false);
+float dn_row_card_ref(uint32_t type, const uint8_t* row, int n, const uint16_t* h, int lanes = 1, bool f32dot = false);
 // the AVX2 fp16 FMA of the exact kernels on 8 values (w * x exact in fp32), in its rounding mode: for the test; false without AVX2
 bool fma16z_x8(const float* w, const float* x, const float* c, float* out);
 // runs of the exact kernels' chains that left fp16's range and were done again by the oracle, since the start

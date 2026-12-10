@@ -6,6 +6,12 @@
 //      kernels (p100_moe_rows_phase, phase 0) against the CPU's exact kernels; the SwiGLU of the handoff (k_cpu_swiglu, through
 //      p100_cpu_swiglu_probe) against the card's own two (k_swiglu_after, swiglu_h16); then the card's down rows of the card's h
 //      against the CPU's of the same h. Every value bit for bit.
+//   3. FNX_ROWS_F32 (WP13): the card's IQ3 row kernels (IQ3_XXS gate|up, IQ3_S/IQ4_XS down — Qwen4-35B-A3B's experts) against
+//      the CPU's references for them (gu_row_card_ref/dn_row_card_ref's f32dot parameter), in the card's regime under the env
+//      flag: run it twice, FNX_ROWS_F32=0 (the fp16 chains) and =1 (the fp32 accumulation). The fp32 regime is the gate;
+//      the fp16 regime's references are the source-level spec (the card's compiled scale multiply may contract), so its
+//      result is reported, not failed on. The gate|up lanes mirror rows_launch's choice: FNX_ROWS_GU_G's when > 2, else
+//      p100_rows_lanes_kq's.
 // Built with the engine's objects (as split_fnx_run): cmake -DSTRATA_BUILD_TESTS=ON, target split_cpu_exact_gpu_test.
 #include "cpu_experts.hpp"
 #include "kernels.hpp"
@@ -207,6 +213,110 @@ void test_rows(cudaStream_t st) {
     std::printf("%s row kernels: gate|up %ld values, %ld not the card's; SwiGLU %ld values, %ld where the three kernels differ; down %ld values, %ld not the card's\n",
                 b_gu || b_h || b_dn ? "FAIL" : "ok  ", n_gu, b_gu, n_h, b_h, n_dn, b_dn);
 }
+
+// FNX_ROWS_F32 (WP13): the card's IQ3 row kernels against the CPU's references for them (cpu_experts.cpp's
+// iq3xxs_gu_row_ref/iq3s_dn_row_ref/iq4xs_dn_row_ref through gu_row_card_ref/dn_row_card_ref's f32dot),
+// in the card's regime under FNX_ROWS_F32 — every value bit for bit. Random valid blocks (each block's d
+// a finite non-zero fp16 in [2^-10, 2^-4]) and bounded normal-mode activations, so both regimes stay
+// finite (the fp16 chains' inf/NaN behaviour is test_rows' wide-range business).
+void test_rows_iq3(cudaStream_t st) {
+    const char* fe = std::getenv("FNX_ROWS_F32");
+    const bool f32 = fe ? std::atoi(fe) != 0 : false;
+    const int ffs = FF / FNX_NCARD;
+    auto bounded = [&]() {   // a normal-mode half in 2^-9 .. ~1, both signs (no rnd_half random mode: its
+        return (uint16_t) (((6 + (int) (rng() % 9)) << 10) | (rng() & 1023u)) | ((uint16_t) (rng() & 1u) << 15);   // +-65504 would overflow the fp16 chains
+    };
+    auto fill = [&](uint32_t ty, std::vector<uint8_t>& v) {
+        const size_t bb = ty == cx::T_IQ3_XXS ? 98 : ty == cx::T_IQ3_S ? 110 : 136;
+        for (size_t b = 0; b < v.size() / bb; ++b) {
+            uint8_t* p = v.data() + b * bb;
+            for (size_t i = 0; i < bb; ++i) p[i] = (uint8_t) rng();
+            const uint16_t dh = (uint16_t) (((5 + (int) (rng() % 7)) << 10) | (rng() & 1023u));
+            std::memcpy(p, &dh, 2);
+        }
+    };
+    long n_gu = 0, b_gu = 0, n_dn = 0, b_dn = 0;
+    for (int nt : {1, 3}) {
+        // gate|up: IQ3_XXS, 2*ffs rows of N values, times x16
+        {
+            const size_t gb = cx::row_bytes(cx::T_IQ3_XXS, N);
+            std::vector<uint8_t> gu((size_t) 2 * ffs * gb);
+            fill(cx::T_IQ3_XXS, gu);
+            std::vector<uint16_t> x16((size_t) nt * N);
+            for (auto& v : x16) v = bounded();
+            Job job{};
+            job.w = 0, job.n = nt;
+            for (int k = 0; k < nt; ++k) job.y[k] = k, job.out[k] = k;
+            const std::vector<Job> jobs{job};
+            const std::vector<int> nj{1};
+            Job* djobs = dev(jobs);
+            int* dnj = dev(nj);
+            uint8_t* dgu = dev(gu);
+            uint16_t* dx = dev(x16);
+            float* dg = nullptr;
+            ck(cudaMalloc(&dg, (size_t) nt * 2 * ffs * 4), "malloc");
+            ck(cudaMemset(dg, 0, (size_t) nt * 2 * ffs * 4), "memset");
+            DW A;
+            A.p = dgu, A.type = cx::T_IQ3_XXS, A.n_in = N, A.n_out = 2 * ffs, A.row_bytes = gb;
+            p100_moe_rows_phase(A, gu.size(), djobs, dnj, 1, nt, dx, dg, 0, st);
+            ck(cudaStreamSynchronize(st), "iq3 gu");
+            const std::vector<float> card = host(dg, (size_t) nt * 2 * ffs);
+            // The card gives TY 18's rows FNX_ROWS_GU_G's lanes when it is > 2; the reference's `lanes` is the
+            // shuffle-add's part count — mirror rows_launch's choice. The card's group split (part*ngr/G,
+            // k_moe_rows) is the reference's formula, so any G models bit for bit.
+            const char* ge = std::getenv("FNX_ROWS_GU_G");
+            const int gu_g = ge ? std::atoi(ge) : 0;
+            const int lanes = gu_g > 2 ? gu_g : p100_rows_lanes_kq(N);
+            for (int j = 0; j < 2 * ffs; ++j)
+                for (int k = 0; k < nt; ++k) {
+                    const float ref = cx::gu_row_card_ref(cx::T_IQ3_XXS, gu.data() + (size_t) j * gb, N, x16.data() + (size_t) k * N, lanes, f32);
+                    ++n_gu;
+                    if (!same32(card[(size_t) k * 2 * ffs + j], ref) && ++b_gu <= 5)
+                        std::printf("  gate|up IQ3_XXS, %d tokens, row %d token %d: card %.9g, CPU %.9g\n", nt, j, k, card[(size_t) k * 2 * ffs + j], ref);
+                }
+            cudaFree(djobs), cudaFree(dnj), cudaFree(dgu), cudaFree(dx), cudaFree(dg);
+        }
+        // down: IQ3_S and IQ4_XS, N rows of ffs values, times h16
+        for (uint32_t dt : {cx::T_IQ3_S, cx::T_IQ4_XS}) {
+            const size_t db = cx::row_bytes(dt, ffs);
+            std::vector<uint8_t> dn((size_t) N * db);
+            fill(dt, dn);
+            std::vector<uint16_t> h16((size_t) nt * ffs);
+            for (auto& v : h16) v = bounded();
+            Job job{};
+            job.w = 0, job.n = nt;
+            for (int k = 0; k < nt; ++k) job.y[k] = k, job.out[k] = k;
+            const std::vector<Job> jobs{job};
+            const std::vector<int> nj{1};
+            Job* djobs = dev(jobs);
+            int* dnj = dev(nj);
+            uint8_t* ddn = dev(dn);
+            uint16_t* dh = dev(h16);
+            float* dout = nullptr;
+            ck(cudaMalloc(&dout, (size_t) nt * N * 4), "malloc");
+            ck(cudaMemset(dout, 0, (size_t) nt * N * 4), "memset");
+            DW D;
+            D.p = ddn, D.type = dt, D.n_in = ffs, D.n_out = N, D.row_bytes = db;
+            p100_moe_rows_phase(D, dn.size(), djobs, dnj, 1, nt, dh, dout, 0, st);
+            ck(cudaStreamSynchronize(st), "iq3 down");
+            const std::vector<float> card = host(dout, (size_t) nt * N);
+            const int lanes = p100_rows_lanes_kq(ffs);
+            for (int i = 0; i < N; ++i)
+                for (int k = 0; k < nt; ++k) {
+                    const float ref = cx::dn_row_card_ref(dt, dn.data() + (size_t) i * db, ffs, h16.data() + (size_t) k * ffs, lanes, f32);
+                    ++n_dn;
+                    if (!same32(card[(size_t) k * N + i], ref) && ++b_dn <= 5)
+                        std::printf("  down %s, %d tokens, row %d token %d: card %.9g, CPU %.9g\n", cx::type_name(dt), nt, i, k,
+                                    card[(size_t) k * N + i], ref);
+                }
+            cudaFree(djobs), cudaFree(dnj), cudaFree(ddn), cudaFree(dh), cudaFree(dout);
+        }
+    }
+    if (f32 && (b_gu || b_dn)) ++fails;   // the fp32 regime is the gate; the fp16 regime's references are the spec (reported, not failed on)
+    std::printf("%s iq3 row kernels (FNX_ROWS_F32=%s): gate|up IQ3_XXS %ld values, %ld not the card's; down IQ3_S/IQ4_XS %ld values, %ld not the card's%s\n",
+                f32 && (b_gu || b_dn) ? "FAIL" : "ok  ", fe ? fe : "unset", n_gu, b_gu, n_dn, b_dn,
+                f32 ? "" : "  (the fp16 regime: the references are the source-level spec — a scale-multiply contraction would show here)");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -222,6 +332,7 @@ int main(int argc, char** argv) {
         std::printf("FNX_ROWS_G1=%s: gate|up rows in %d lane(s), a 256-value down row in %d\n", std::getenv("FNX_ROWS_G1") ? std::getenv("FNX_ROWS_G1") : "unset",
                     p100_rows_lanes_kq(N), p100_rows_lanes_kq(FF / FNX_NCARD));
         test_rows(st);
+        test_rows_iq3(st);
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 2;

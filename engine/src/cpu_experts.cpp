@@ -549,9 +549,153 @@ bool exact_ok(uint32_t gu_type, uint32_t dn_type) {
            (dn_type == T_IQ4_NL || dn_type == T_Q5_1 || dn_type == T_Q8_0 || dn_type == T_Q5_K || dn_type == T_Q6_KH);
 }
 
+// ---- FNX_ROWS_F32 (WP13, 9 Dec 2026): the card's IQ3 row types — Qwen4-35B-A3B's experts (IQ3_XXS gate|up,
+// IQ3_S/IQ4_XS down) — in the card's two arithmetics. The card's side is p100_moe_rows.cuh's k_moe_rows +
+// row_run (TY 18/21/23) over the tables tabs_kernel builds (p100_iq_gemm.cuh): the weights are the grid's
+// magnitudes with the block's sign bits applied — exact fp16 values for IQ3_XXS/IQ3_S (the magnitudes are
+// small integers), IQ4_XS: kvalues_iq4nl[q] x the run's scale, rounded to fp16 as finish_s does — in the
+// row's value order (the card pairs its decoded halves with x positionally and serves the model's text;
+// cpu_exact_gpu_test confirms the mapping against the card bit for bit, both regimes).
+//   f32dot=false: the card's fp16 chains — two chains from +0 (the even values, the odd ones),
+//     f16_fma_ref a step, the run's scale once on the sum as one fused multiply-add: the card's source
+//     reads `s[k] += d0 * (f.x + f.y)`, and its build (--use_fast_math, fmad on) compiles that scale step
+//     to an FFMA — measured on the card (WP13's cpu_exact_gpu_test run: the unfused form differed from
+//     the card in 54% of the gate|up values at fp32-ulp distance, the fused form bit for bit), so the
+//     reference fuses too. (The fp16 chains' bits are the pre-WP13 kernel's; nothing downstream depends
+//     on them bit for bit — this regime is the specification of the flag-off card.)
+//   f32dot=true: the card under FNX_ROWS_F32=1 — the pinned ops of row_run's F32 path: the same fp16
+//     weights and x unpacked exactly, two fp32 chains (std::fma a step — the exact product, one rounding
+//     to fp32), the scale once on the sum as one std::fma (IQ3_XXS/IQ3_S), or no scale (IQ4_XS: baked in).
+// The parts and the xor-shuffle reduce are the references' as ever (`lanes` parts of the 256-value groups).
+namespace {
+// the run's 32 weights as fp16 (grid magnitude x sign bit — the card's o[] halves, widened exactly) and the
+// chain's two halves; shared by the three type references
+inline void iq3_chain_accum(float& s, const uint16_t* w, const uint16_t* xr, float d0, bool f32dot, bool scaled) {
+    if (f32dot) {
+        float fx = 0.0f, fy = 0.0f;
+        for (int t = 0; t < 16; ++t) {
+            fx = std::fma(half_f(w[2 * t]), half_f(xr[2 * t]), fx);
+            fy = std::fma(half_f(w[2 * t + 1]), half_f(xr[2 * t + 1]), fy);
+        }
+        s = scaled ? std::fma(d0, fx + fy, s) : s + (fx + fy);
+    } else {
+        uint16_t lo = 0, hi = 0;
+        for (int t = 0; t < 16; ++t) {
+            lo = f16_fma_ref(w[2 * t], xr[2 * t], lo);
+            hi = f16_fma_ref(w[2 * t + 1], xr[2 * t + 1], hi);
+        }
+        const float add = half_f(lo) + half_f(hi);
+        s = scaled ? std::fma(d0, add, s) : s + add;   // the card's scale step contracts to an FFMA (measured, WP13)
+    }
+}
+// the parts into one sum, as the warp's xor shuffles do (the references' existing form)
+inline float iq3_lane_reduce(float (&s)[8], int lanes) {
+    for (int o = 1; o < lanes; o <<= 1)
+        for (int p = 0; p + o < lanes; p += 2 * o) s[p] = s[p] + s[p + o];
+    return s[0];
+}
+
+// IQ3_XXS (block 98 B: d, qs[64], sas[32] — a 4-bit scale and four 7-bit sign fields a 32-value run):
+// value 8*l+m of the run from grid byte qs[2*l] (m < 4) or qs[2*l+1] (m >= 4), signed by bit m of
+// ksigns_iq2xs[(aux >> 7*l) & 127]; the run's scale d * (1 + 2 * (aux >> 28)) * 0.25, once on its sum.
+float iq3xxs_gu_row_ref(const uint8_t* row, int n, const uint16_t* x, int lanes, bool f32dot) {
+    constexpr int bb = 98, nruns_per_gr = 8;
+    const int nruns = n / 32, ngr = (nruns + nruns_per_gr - 1) / nruns_per_gr;
+    float s[8] = {};
+    for (int p = 0; p < lanes; ++p)
+        for (int g = p * ngr / lanes; g < (p + 1) * ngr / lanes; ++g) {
+            const uint8_t* b = row + (size_t) g * bb;
+            const float d = half_f(rd16(b));
+            for (int ib = 0; ib < nruns_per_gr; ++ib) {
+                const uint8_t* qs = b + 2 + 8 * ib;
+                uint32_t aux;
+                std::memcpy(&aux, b + 66 + 4 * ib, 4);
+                const float d0 = d * float(1 + 2 * (int) (aux >> 28)) * 0.25f;
+                uint16_t w[32];
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t sg = conv::ksigns_iq2xs()[(aux >> (7 * l)) & 127];
+                    const uint32_t g1 = conv::iq3xxs_grid()[qs[2 * l]], g2 = conv::iq3xxs_grid()[qs[2 * l + 1]];
+                    for (int m = 0; m < 8; ++m) {
+                        const uint32_t mag = m < 4 ? (g1 >> (8 * m)) & 255u : (g2 >> (8 * (m - 4))) & 255u;
+                        w[8 * l + m] = (uint16_t) (h16_int((int) mag) | (((sg >> m) & 1u) << 15));
+                    }
+                }
+                iq3_chain_accum(s[p], w, x + (size_t) g * 256 + ib * 32, d0, f32dot, true);
+            }
+        }
+    return iq3_lane_reduce(s, lanes);
+}
+
+// IQ3_S (block 110 B: d, qs[64], qh[8], signs[32], scales[4]): value 8*l+m of the run from iq3s_grid at
+// qs[2*l] | (qh[IB] bit << 8) (i1) or qs[2*l+1] | (qh[IB] bit << 7) (i2) — the grid index's 9th bit comes
+// from the run's qh byte — signed by bit m of the run's sign word (signs[32], byte l); the run's scale
+// d * (1 + 2 * sc), sc the 4-bit scales[IB/2] nibble, once on its sum. Down row: `lanes` parts, times h.
+float iq3s_dn_row_ref(const uint8_t* row, int n, const uint16_t* h, int lanes, bool f32dot) {
+    constexpr int bb = 110, nruns_per_gr = 8;
+    const int nruns = n / 32, ngr = (nruns + nruns_per_gr - 1) / nruns_per_gr;
+    float s[8] = {};
+    for (int p = 0; p < lanes; ++p)
+        for (int g = p * ngr / lanes; g < (p + 1) * ngr / lanes; ++g) {
+            const uint8_t* b = row + (size_t) g * bb;
+            const float d = half_f(rd16(b));
+            for (int ib = 0; ib < nruns_per_gr; ++ib) {
+                const uint8_t* qs = b + 2 + 8 * ib;
+                const uint32_t qh = b[66 + ib];
+                uint32_t sg4;
+                std::memcpy(&sg4, b + 74 + 4 * ib, 4);
+                const uint32_t sc = (b[106 + ib / 2] >> (4 * (ib & 1))) & 15u;
+                const float d0 = d * float(1 + 2 * (int) sc);
+                uint16_t w[32];
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t i1 = qs[2 * l] | ((qh << (8 - 2 * l)) & 256u);
+                    const uint32_t i2 = qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256u);
+                    const uint32_t g1 = conv::iq3s_grid()[i1], g2 = conv::iq3s_grid()[i2];
+                    const uint32_t sg = (sg4 >> (8 * l)) & 255u;
+                    for (int m = 0; m < 8; ++m) {
+                        const uint32_t mag = m < 4 ? (g1 >> (8 * m)) & 255u : (g2 >> (8 * (m - 4))) & 255u;
+                        w[8 * l + m] = (uint16_t) (h16_int((int) mag) | (((sg >> m) & 1u) << 15));
+                    }
+                }
+                iq3_chain_accum(s[p], w, h + (size_t) g * 256 + ib * 32, d0, f32dot, true);
+            }
+        }
+    return iq3_lane_reduce(s, lanes);
+}
+
+// IQ4_XS (block 136 B: d, scales_h[2], scales_l[4], qs[128]): the run's 6-bit scale ls, the card's decode
+// (finish_s<23>): dd = fp16(d * (ls - 32)), the weights fp16(kvalues_iq4nl[q] * dd) — one fp16 rounding a
+// weight, as the card's HMUL2 gives them — in the row's order (value v < 16: qs16[v]'s low nibble, else
+// qs16[v-16]'s high one, as ggml's dequantize_row_iq4_xs and the fp32 CPU path read them). The scale is
+// in the weights: the sum takes none (scaled = false).
+float iq4xs_dn_row_ref(const uint8_t* row, int n, const uint16_t* h, int lanes, bool f32dot) {
+    constexpr int bb = 136, nruns_per_gr = 8;
+    const int nruns = n / 32, ngr = (nruns + nruns_per_gr - 1) / nruns_per_gr;
+    float s[8] = {};
+    for (int p = 0; p < lanes; ++p)
+        for (int g = p * ngr / lanes; g < (p + 1) * ngr / lanes; ++g) {
+            const uint8_t* b = row + (size_t) g * bb;
+            const float d = half_f(rd16(b));
+            const uint32_t sh = rd16(b + 2);
+            for (int ib = 0; ib < nruns_per_gr; ++ib) {
+                const uint8_t* qs16 = b + 8 + 16 * ib;
+                const uint32_t ls = ((b[4 + ib / 2] >> (4 * (ib & 1))) & 15u) | (((sh >> (2 * ib)) & 3u) << 4);
+                const uint16_t dd = f16_from_f32_ref(d * float((int) ls - 32));
+                uint16_t w[32];
+                for (int v = 0; v < 32; ++v)
+                    w[v] = h16_mul_ref(h16_int(KV_IQ4NL[v < 16 ? qs16[v] & 15 : qs16[v - 16] >> 4]), dd);
+                iq3_chain_accum(s[p], w, h + (size_t) g * 256 + ib * 32, 0.0f, f32dot, false);
+            }
+        }
+    return iq3_lane_reduce(s, lanes);
+}
+}  // namespace
+
 // the card's gate|up row (p100_moe_rows.cuh k_moe_rows, kq_finish of p100_iq_gemm.cuh) with the oracle's steps: `lanes` parts, part p
-// the 256-value groups [p * ngr / lanes, (p + 1) * ngr / lanes); a run's two chains from +0; the parts added as the xor shuffles do
-float gu_row_card_ref(uint32_t type, const uint8_t* row, int n, const uint16_t* x, int lanes) {
+// the 256-value groups [p * ngr / lanes, (p + 1) * ngr / lanes); a run's two chains from +0; the parts added as the xor shuffles do.
+// f32dot (WP13): the card under FNX_ROWS_F32=1 — for the IQ3 types only (the covered types' card path does not read the flag);
+// their references and both arithmetics are below (iq3xxs_gu_row_ref).
+float gu_row_card_ref(uint32_t type, const uint8_t* row, int n, const uint16_t* x, int lanes, bool f32dot) {
+    if (type == T_IQ3_XXS) return iq3xxs_gu_row_ref(row, n, x, lanes, f32dot);
     const bool k5 = type == T_Q5_K;
     const int bb = k5 ? 176 : 144, nruns = n / 32, ngr = (nruns + 7) / 8;
     float s[8] = {};
@@ -583,8 +727,12 @@ float gu_row_card_ref(uint32_t type, const uint8_t* row, int n, const uint16_t* 
     return s[0];
 }
 // the card's down row (one lane): IQ4_NL fp16(v d), Q8_0 fp16(q d), Q5_1 fp16(q d + m); Qwen4-35B's K-quant down rows (kq_finish of
-// p100_iq_gemm.cuh): Q5_K fp16(q fp16(d sc) + fp16(-dmin m)) as its gate|up, Q6_K half blocks fp16((q - 32) fp16(d sc)), a scale a 16 values
-float dn_row_card_ref(uint32_t type, const uint8_t* row, int n, const uint16_t* h) {
+// p100_iq_gemm.cuh): Q5_K fp16(q fp16(d sc) + fp16(-dmin m)) as its gate|up, Q6_K half blocks fp16((q - 32) fp16(d sc)), a scale a 16 values.
+// f32dot/lanes (WP13): the IQ3_S/IQ4_XS references below model the card under FNX_ROWS_F32 (fp32 accumulation) and its lanes a down row
+// (this model's: 2); the covered types' rows are the same either way and keep their one-lane form.
+float dn_row_card_ref(uint32_t type, const uint8_t* row, int n, const uint16_t* h, int lanes, bool f32dot) {
+    if (type == T_IQ3_S) return iq3s_dn_row_ref(row, n, h, lanes, f32dot);
+    if (type == T_IQ4_XS) return iq4xs_dn_row_ref(row, n, h, lanes, f32dot);
     const int bb = type == T_Q5_1 ? 24 : type == T_Q8_0 ? 34 : 18;
     float s = 0.f;
     for (int b = 0; b < n / 32; ++b) {
