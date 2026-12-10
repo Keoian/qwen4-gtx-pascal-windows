@@ -31,6 +31,25 @@ __device__ __forceinline__ const char* moe_expert_(const char* wa, size_t sa, co
     return ep ? ep[e] : wa + (size_t) e * sa;
 }
 
+// FNX_PF_F32 (WP17, 2026-12-09): the prompt path's expert kernels accumulate in fp32 instead
+// of GP104's HFMA2 pipe — 1/64 the FFMA rate, and the prefill's wall (the experts are 96% of a 512-row
+// read, at the pipe's ~100 GFLOP/s ceiling; logs/wp17-prefill.md). WP13's FNX_ROWS_F32 technique on the
+// tile kernels: the same decoded weights and the same x, converted exactly, two fp32 chains as the half2
+// lanes are, one __fmaf_rn a step. finish_s baked the run's scale into the fp16 weights, so no scale comes
+// off the sums. The bits change (more accurately); TY 18/21/23 only (this model's expert types: gu IQ3_XXS,
+// down IQ3_S and IQ4_XS), the jobv tiles included. Mode 7's kernel and jobv5's 64-row tiles keep the HFMA2
+// path. The off-value is 0 (the default — the pre-WP17 HFMA2 kernels).
+int pf_f32() {
+    static const int v = [] {
+        const char* e = std::getenv("FNX_PF_F32");
+        const int f = e ? std::atoi(e) : 0;
+        if (f != 0 && f != 1) throw std::runtime_error("FNX_PF_F32: 0 (the pre-WP17 kernels) or 1 (fp32 accumulation)");
+        if (f) std::fprintf(stderr, "fnx: FNX_PF_F32 1: the prompt path's expert kernels accumulate in fp32 (TY 18/21/23)\n");
+        return f;
+    }();
+    return v;
+}
+
 struct JobArgs {
     Tabs t;
     const char* wa;
@@ -45,7 +64,8 @@ struct JobArgs {
 };
 
 // gemm4_kernel over one tile of one job's tokens: block (rows group, 2 job + tile)
-template <int TY>
+// F32 (WP17's FNX_PF_F32): the products accumulate in two fp32 chains instead of GP104's HFMA2 pipe.
+template <int TY, bool F32 = false>
 __launch_bounds__(kThreads)
 __global__ void k_gemm4_job(JobArgs a) {
     extern __shared__ uint4 sm[];
@@ -70,10 +90,11 @@ __global__ void k_gemm4_job(JobArgs a) {
     const Tabs t = a.t;
     half2 h[TL][RL];
     float s[TL][RL];
+    float fa[TL][RL], fb[TL][RL];   // FNX_PF_F32 (WP17): the half2 lanes' even/odd positions as fp32 chains
 #pragma unroll
     for (int i = 0; i < TL; ++i)
 #pragma unroll
-        for (int r = 0; r < RL; ++r) { h[i][r] = as_half2(0u); s[i][r] = 0.0f; }
+        for (int r = 0; r < RL; ++r) { h[i][r] = as_half2(0u); s[i][r] = 0.0f; fa[i][r] = 0.0f; fb[i][r] = 0.0f; }
     stage_tabs<TY>(t, tab, tid, NT);
     __syncthreads();
     const BigJob& jb = *reinterpret_cast<const BigJob*>(sj);
@@ -131,18 +152,39 @@ __global__ void k_gemm4_job(JobArgs a) {
 #pragma unroll
                 for (int i = 0; i < TL; ++i) xr[i] = sx[xb + i * KU + cc];
                 cc = (cc + 1) & (KU - 1);
-#define P100_MACJ(F) \
-                _Pragma("unroll") \
-                for (int i = 0; i < TL; ++i) \
+                if constexpr (F32) {
+                    // FNX_PF_F32 (WP17): the same products as the HFMA2 path below — the same decoded weights
+                    // and the same x, converted exactly — summed in two fp32 chains (the half2 lanes' even/odd
+                    // positions), one __fmaf_rn a step. finish_s baked the run's scale into the weights, so no
+                    // scale comes off the sums; the bits change (more accurately than the fp16 partial sums).
+#define P100_MACF(F) \
                     _Pragma("unroll") \
-                    for (int r = 0; r < RL; ++r) h[i][r] = __hfma2(as_half2(wr[r].F), as_half2(xr[i].F), h[i][r]);
-                P100_MACJ(x) P100_MACJ(y) P100_MACJ(z) P100_MACJ(w)
+                    for (int r = 0; r < RL; ++r) { \
+                        const float2 wf = __half22float2(as_half2(wr[r].F)); \
+                        _Pragma("unroll") \
+                        for (int i = 0; i < TL; ++i) { \
+                            const float2 xf = __half22float2(as_half2(xr[i].F)); \
+                            fa[i][r] = __fmaf_rn(wf.x, xf.x, fa[i][r]); \
+                            fb[i][r] = __fmaf_rn(wf.y, xf.y, fb[i][r]); \
+                        } \
+                    }
+                    P100_MACF(x) P100_MACF(y) P100_MACF(z) P100_MACF(w)
+#undef P100_MACF
+                } else {
+#define P100_MACJ(F) \
+                    _Pragma("unroll") \
+                    for (int i = 0; i < TL; ++i) \
+                        _Pragma("unroll") \
+                        for (int r = 0; r < RL; ++r) h[i][r] = __hfma2(as_half2(wr[r].F), as_half2(xr[i].F), h[i][r]);
+                    P100_MACJ(x) P100_MACJ(y) P100_MACJ(z) P100_MACJ(w)
 #undef P100_MACJ
+                }
             }
+            if constexpr (!F32)
 #pragma unroll
-            for (int i = 0; i < TL; ++i)
+                for (int i = 0; i < TL; ++i)
 #pragma unroll
-                for (int r = 0; r < RL; ++r) fold_one(h[i][r], s[i][r]);
+                    for (int r = 0; r < RL; ++r) fold_one(h[i][r], s[i][r]);
         }
         __syncthreads();
     }
@@ -152,7 +194,7 @@ __global__ void k_gemm4_job(JobArgs a) {
             if (t0 + i < tend) {
                 float* yr = a.Y + std::size_t(jb.out[t0 + i]) * N + n0;
 #pragma unroll
-                for (int r = 0; r < RL; ++r) yr[r] = s[i][r];
+                for (int r = 0; r < RL; ++r) yr[r] = F32 ? fa[i][r] + fb[i][r] : s[i][r];
             }
     }
 }
@@ -162,6 +204,12 @@ void job_launch(const JobArgs& a, int njobs_cap, cudaStream_t s) {
     constexpr std::size_t smem = (std::size_t(k4NB) * k4KU + std::size_t(k4TB) * k4KU + std::size_t(k4NB) * kSU<TY> + TabU<TY>::n) * 16 + sizeof(BigJob);
     static_assert(smem <= 48 * 1024, "p100 moe: shared memory past Pascal's limit");
     static_assert(PF_JOB <= 2 * k4TB, "p100 moe: a job fills at most two tiles");
+    if constexpr (TY == 18 || TY == 21 || TY == 23) {
+        if (pf_f32()) {   // FNX_PF_F32 (WP17)
+            k_gemm4_job<TY, true><<<dim3((a.N + k4NB - 1) / k4NB, njobs_cap * 2), kThreads, smem, s>>>(a);
+            return;
+        }
+    }
     k_gemm4_job<TY><<<dim3((a.N + k4NB - 1) / k4NB, njobs_cap * 2), kThreads, smem, s>>>(a);
 }
 
@@ -207,7 +255,8 @@ __device__ __forceinline__ void jobv_finish(const uint4* tab, const Tabs& t, con
 }
 
 // one tile's products with lanes of RL rows x TL tokens: 128 / RL row groups by NT RL / 128 token groups
-template <int TY, int NT, int RL, int TL, bool PF, int NBX = k4NB>
+// F32 (WP17's FNX_PF_F32): the products accumulate in two fp32 chains instead of GP104's HFMA2 pipe.
+template <int TY, int NT, int RL, int TL, bool PF, int NBX = k4NB, bool F32 = false>
 __device__ __forceinline__ void jobv_tile(const JobArgs& a, uint4* const sm, const BigJob* const jg, const int t00, const int tend) {
     constexpr int KU = k4KU, SU = kSU<TY>, NB = NBX, TBX = NBX == k4NB ? NT / NB * k4TB : 2 * k4TB;   // jobv5: 64 rows x 96 tokens
     constexpr int NRG = NB / RL, TG = NT / NRG, TBm = TG * TL, XL = (TBm * KU + NT - 1) / NT;
@@ -231,10 +280,11 @@ __device__ __forceinline__ void jobv_tile(const JobArgs& a, uint4* const sm, con
     }
     half2 h[TL][RL];
     float s[TL][RL];
+    float fa[TL][RL], fb[TL][RL];   // FNX_PF_F32 (WP17): the half2 lanes' even/odd positions as fp32 chains
 #pragma unroll
     for (int i = 0; i < TL; ++i)
 #pragma unroll
-        for (int r = 0; r < RL; ++r) { h[i][r] = as_half2(0u); s[i][r] = 0.0f; }
+        for (int r = 0; r < RL; ++r) { h[i][r] = as_half2(0u); s[i][r] = 0.0f; fa[i][r] = 0.0f; fb[i][r] = 0.0f; }
     const bool act = t0 < tend && n0 < N;
     const uint8_t* const we = reinterpret_cast<const uint8_t*>(moe_expert_(a.wa, a.sa, a.ep, __ldg(&jg->w)));
     const int nu = a.K / 8;
@@ -337,18 +387,39 @@ __device__ __forceinline__ void jobv_tile(const JobArgs& a, uint4* const sm, con
 #pragma unroll
                 for (int i = 0; i < TL; ++i) xr[i] = sx[xb + i * KU + cc];
                 cc = (cc + 1) & (KU - 1);
-#define P100_MACV(F) \
-                _Pragma("unroll") \
-                for (int i = 0; i < TL; ++i) \
+                if constexpr (F32) {
+                    // FNX_PF_F32 (WP17): the same products as the HFMA2 path below — the same decoded weights
+                    // and the same x, converted exactly — summed in two fp32 chains (the half2 lanes' even/odd
+                    // positions), one __fmaf_rn a step. finish_s baked the run's scale into the weights, so no
+                    // scale comes off the sums; the bits change (more accurately than the fp16 partial sums).
+#define P100_MACF(F) \
                     _Pragma("unroll") \
-                    for (int r = 0; r < RL; ++r) h[i][r] = __hfma2(as_half2(wr[r].F), as_half2(xr[i].F), h[i][r]);
-                P100_MACV(x) P100_MACV(y) P100_MACV(z) P100_MACV(w)
+                    for (int r = 0; r < RL; ++r) { \
+                        const float2 wf = __half22float2(as_half2(wr[r].F)); \
+                        _Pragma("unroll") \
+                        for (int i = 0; i < TL; ++i) { \
+                            const float2 xf = __half22float2(as_half2(xr[i].F)); \
+                            fa[i][r] = __fmaf_rn(wf.x, xf.x, fa[i][r]); \
+                            fb[i][r] = __fmaf_rn(wf.y, xf.y, fb[i][r]); \
+                        } \
+                    }
+                    P100_MACF(x) P100_MACF(y) P100_MACF(z) P100_MACF(w)
+#undef P100_MACF
+                } else {
+#define P100_MACV(F) \
+                    _Pragma("unroll") \
+                    for (int i = 0; i < TL; ++i) \
+                        _Pragma("unroll") \
+                        for (int r = 0; r < RL; ++r) h[i][r] = __hfma2(as_half2(wr[r].F), as_half2(xr[i].F), h[i][r]);
+                    P100_MACV(x) P100_MACV(y) P100_MACV(z) P100_MACV(w)
 #undef P100_MACV
+                }
             }
+            if constexpr (!F32)
 #pragma unroll
-            for (int i = 0; i < TL; ++i)
+                for (int i = 0; i < TL; ++i)
 #pragma unroll
-                for (int r = 0; r < RL; ++r) fold_one(h[i][r], s[i][r]);
+                    for (int r = 0; r < RL; ++r) fold_one(h[i][r], s[i][r]);
         }
         __syncthreads();
     }
@@ -358,13 +429,14 @@ __device__ __forceinline__ void jobv_tile(const JobArgs& a, uint4* const sm, con
             if (t0 + i < tend) {
                 float* yr = a.Y + std::size_t(__ldg(&jg->out[t0 + i])) * N + n0;
 #pragma unroll
-                for (int r = 0; r < RL; ++r) yr[r] = s[i][r];
+                for (int r = 0; r < RL; ++r) yr[r] = F32 ? fa[i][r] + fb[i][r] : s[i][r];
             }
     }
 }
 
 // block (rows group, tile of a job): NT = 128 two tiles of 48 tokens a job, NT = 256 one of 96
-template <int TY, int NT, bool PF>
+// F32 (WP17's FNX_PF_F32): passed to the tiles' fp32-accumulate products.
+template <int TY, int NT, bool PF, bool F32 = false>
 __launch_bounds__(NT)
 __global__ void k_job_v(JobArgs a) {
     extern __shared__ uint4 sm[];
@@ -378,14 +450,14 @@ __global__ void k_job_v(JobArgs a) {
     __syncthreads();
     const int nt = tend - t00;
     const int w = a.fit && nt <= 36 ? 1 : W;   // the lanes for the tokens of one group of 128, or of all the block's
-    if (nt > 36 * w) jobv_tile<TY, NT, 8, 6, PF>(a, sm, jg, t00, tend);
-    else if (nt > 24 * w) jobv_tile<TY, NT, 4, 9, PF>(a, sm, jg, t00, tend);
-    else if (nt > 18 * w) jobv_tile<TY, NT, 4, 6, PF>(a, sm, jg, t00, tend);
-    else if (nt > 12 * w) jobv_tile<TY, NT, 2, 9, PF>(a, sm, jg, t00, tend);
-    else if (nt > 9 * w) jobv_tile<TY, NT, 2, 6, PF>(a, sm, jg, t00, tend);
-    else if (nt > 6 * w) jobv_tile<TY, NT, 1, 9, PF>(a, sm, jg, t00, tend);
-    else if (nt > 3 * w) jobv_tile<TY, NT, 1, 6, PF>(a, sm, jg, t00, tend);
-    else jobv_tile<TY, NT, 1, 3, PF>(a, sm, jg, t00, tend);
+    if (nt > 36 * w) jobv_tile<TY, NT, 8, 6, PF, k4NB, F32>(a, sm, jg, t00, tend);
+    else if (nt > 24 * w) jobv_tile<TY, NT, 4, 9, PF, k4NB, F32>(a, sm, jg, t00, tend);
+    else if (nt > 18 * w) jobv_tile<TY, NT, 4, 6, PF, k4NB, F32>(a, sm, jg, t00, tend);
+    else if (nt > 12 * w) jobv_tile<TY, NT, 2, 9, PF, k4NB, F32>(a, sm, jg, t00, tend);
+    else if (nt > 9 * w) jobv_tile<TY, NT, 2, 6, PF, k4NB, F32>(a, sm, jg, t00, tend);
+    else if (nt > 6 * w) jobv_tile<TY, NT, 1, 9, PF, k4NB, F32>(a, sm, jg, t00, tend);
+    else if (nt > 3 * w) jobv_tile<TY, NT, 1, 6, PF, k4NB, F32>(a, sm, jg, t00, tend);
+    else jobv_tile<TY, NT, 1, 3, PF, k4NB, F32>(a, sm, jg, t00, tend);
 }
 
 // FNX_PF_JOBV 5 (jobv5_patch.py): block (64 rows, a job of at most 96 tokens), two blocks an SM
@@ -564,8 +636,23 @@ void jobv_launch(const JobArgs& a, int njobs_cap, int mode, cudaStream_t s) {
             return;
         }
         if (mode >= 2) {
+            if constexpr (TY == 18 || TY == 21 || TY == 23) {
+                if (pf_f32()) {   // FNX_PF_F32 (WP17): this model's expert types take the fp32-accumulate tiles
+                    if (mode >= 4)
+                        k_job_v<TY, 256, true, true><<<dim3(rows, njobs_cap * ((PF_JOB + 2 * k4TB - 1) / (2 * k4TB))), 256, kJobVSmem<TY, 256>, s>>>(a);
+                    else k_job_v<TY, 256, false, true><<<dim3(rows, njobs_cap * ((PF_JOB + 2 * k4TB - 1) / (2 * k4TB))), 256, kJobVSmem<TY, 256>, s>>>(a);
+                    return;
+                }
+            }
             if (mode >= 4) k_job_v<TY, 256, true><<<dim3(rows, njobs_cap * ((PF_JOB + 2 * k4TB - 1) / (2 * k4TB))), 256, kJobVSmem<TY, 256>, s>>>(a);
             else k_job_v<TY, 256, false><<<dim3(rows, njobs_cap * ((PF_JOB + 2 * k4TB - 1) / (2 * k4TB))), 256, kJobVSmem<TY, 256>, s>>>(a);
+            return;
+        }
+    }
+    if constexpr (TY == 18 || TY == 21 || TY == 23) {
+        if (pf_f32()) {   // FNX_PF_F32 (WP17)
+            if (mode >= 4) k_job_v<TY, 128, true, true><<<dim3(rows, njobs_cap * ((PF_JOB + k4TB - 1) / k4TB)), 128, kJobVSmem<TY, 128>, s>>>(a);
+            else k_job_v<TY, 128, false, true><<<dim3(rows, njobs_cap * ((PF_JOB + k4TB - 1) / k4TB)), 128, kJobVSmem<TY, 128>, s>>>(a);
             return;
         }
     }
