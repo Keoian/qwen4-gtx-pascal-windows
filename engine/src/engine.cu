@@ -1596,7 +1596,123 @@ void Engine::embed_into(int r, int k, int p0, const std::function<int(int)>& tok
         for (int c = 0; c < HC; ++c) std::memcpy(h_.R0 + (size_t) (r + j) * D + c * N, emb.data() + (size_t) j * N, N * sizeof(float));
 }
 
+// FNX_KTIME (WP1): in-engine %globaltimer instrumentation of the MoE row kernels and the cache copy. The window
+// profiler's gu/down buckets count whatever the driver runs between two window-stream stamps — including the copy
+// kernel's PCIe stalls on st3 — so they cannot tell true FFN time from copy time. This gives every launch one counter
+// slot ([start, end, bytes]: atomicMin/atomicMax over the blocks = the kernel's true wall, the copy kernel adds its
+// bytes), re-arms the slots before every window (k_ktime_init on the window stream, ahead of the graph launch), reads
+// them back after every window's sync (ktime_collect, from prof_collect), and reports on the profiler's
+// FNX_PROF_EVERY cadence. Off by default: with FNX_KTIME unset, ktime_slot returns null and nothing is allocated,
+// stamped, or printed — a run without the flag behaves exactly as before.
+namespace {
+constexpr int KT_NCAT = 5;   // gu phase 1, gu phase 2, down phase 1, down phase 2, the cache copy (p100_moe_rows.cuh)
+constexpr int KT_CAP = 64;   // a window's launches per category (40 layers + the draft layer's; more sets overflow)
+struct KTime {
+    bool on = env_flag("FNX_KTIME");
+    unsigned long long* dev = nullptr;
+    int dev0 = -1;
+    int idx[KT_NCAT] = {};
+    double sum[MAXT + 1][KT_NCAT] = {};        // ms per window per category, summed between reports
+    unsigned long long bytes[MAXT + 1] = {};   // the copy's bytes, summed between reports
+    long cnt[MAXT + 1][KT_NCAT] = {};          // launches counted, per report interval
+    long long mx[MAXT + 1][KT_NCAT] = {};      // the largest single launch (ns), per report interval
+    long kmrd[MAXT + 1] = {};                  // k_moe_rows_d's launches (its slot's bytes word), per report interval
+    long windows[MAXT + 1] = {};
+    long since = 0;
+    bool overflow = false;
+};
+KTime& ktime_state() {
+    static KTime k;
+    return k;
+}
+__global__ void k_ktime_init(unsigned long long* p, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        p[3 * i] = ~0ull;   // start: atomicMin against any real timestamp
+        p[3 * i + 1] = 0;   // end
+        p[3 * i + 2] = 0;   // bytes
+    }
+}
+}  // namespace
+
+unsigned long long* ktime_slot(int cat) {   // declared in p100_moe_rows.cuh; called from p100_moe.cu's TU
+    KTime& k = ktime_state();
+    if (!k.on) return nullptr;
+    int dev = 0;
+    ck(cudaGetDevice(&dev), "ktime dev");
+    if (k.dev0 < 0) k.dev0 = dev;
+    else if (dev != k.dev0) return nullptr;   // the counters live on the first card, as the profiler's stamps do
+    if (!k.dev) ck(cudaMalloc(&k.dev, sizeof(unsigned long long) * (size_t) KT_NCAT * KT_CAP * 3), "ktime");
+    if (k.idx[cat] >= KT_CAP) {
+        k.overflow = true;
+        return nullptr;
+    }
+    return k.dev + ((size_t) cat * KT_CAP + k.idx[cat]++) * 3;
+}
+
+void ktime_window_begin(CardBuf& b) {
+    KTime& k = ktime_state();
+    if (!k.on || !k.dev) return;   // off, or not allocated yet (ktime_slot does that at the first capture)
+    if (k.dev0 >= 0 && b.dev != k.dev0) return;
+    // Ordered on the window stream ahead of the graph launch: every slot the window's kernels write is re-armed first.
+    // Graphs capture their slots once and replays rewrite them; the cursors go back to 0 for the next capture.
+    k_ktime_init<<<1, KT_NCAT * KT_CAP, 0, b.st>>>(k.dev, KT_NCAT * KT_CAP);
+    for (int q = 0; q < KT_NCAT; ++q) k.idx[q] = 0;
+}
+
+void ktime_collect(int T) {
+    KTime& k = ktime_state();
+    if (!k.on || !k.dev || T < 1 || T > MAXT) return;
+    ck(cudaSetDevice(k.dev0), "set");
+    std::vector<unsigned long long> t((size_t) KT_NCAT * KT_CAP * 3);
+    ck(cudaMemcpy(t.data(), k.dev, t.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost), "ktime read");
+    for (int cat = 0; cat < KT_NCAT; ++cat)
+        for (int i = 0; i < KT_CAP; ++i) {
+            const size_t s = ((size_t) cat * KT_CAP + i) * 3;
+            if (t[s + 1] == 0 || t[s + 1] <= t[s]) continue;   // an unused slot (re-armed) or one this window did not fill
+            const unsigned long long span = t[s + 1] - t[s];
+            k.sum[T][cat] += (double) span / 1e6;
+            ++k.cnt[T][cat];
+            if ((long long) span > k.mx[T][cat]) k.mx[T][cat] = (long long) span;
+            if (cat < 4) k.kmrd[T] += (long long) t[s + 2];   // k_moe_rows_d counts its launches in the slot's bytes word
+            else k.bytes[T] += t[s + 2];
+        }
+    ++k.windows[T];
+    // the profiler's cadence: report after this many windows
+    static const int every = [] {
+        const char* e = std::getenv("FNX_PROF_EVERY");
+        const int v = e ? std::atoi(e) : 100;
+        return v < 1 ? 1 : v;
+    }();
+    if (++k.since < every) return;
+    k.since = 0;
+    for (int w = 1; w <= MAXT; ++w) {
+        if (!k.windows[w]) continue;
+        const double n = (double) k.windows[w];
+        const double gu = (k.sum[w][0] + k.sum[w][1]) / n, dn = (k.sum[w][2] + k.sum[w][3]) / n, cp = k.sum[w][4] / n;
+        const double mb = (double) k.bytes[w] / n / 1e6;                   // the copy's bytes a window, in MB (1e6, as the rate)
+        const double gbs = cp > 0 ? (double) k.bytes[w] / (1e6 * cp * n) : 0;   // MB per ms is GB/s
+        std::fprintf(stderr,
+                     "fnx ktime T=%d n=%ld gu_true=%.2f [gu1 %.2f n=%ld max %.3f | gu2 %.2f n=%ld max %.3f] "
+                     "down_true=%.2f [dn1 %.2f n=%ld max %.3f | dn2 %.2f n=%ld max %.3f] "
+                     "copy=%.2f bytes=%.1fMB rate=%.1fGB/s [n=%ld max %.3f] kmrd=%ld%s\n",
+                     w, k.windows[w], gu, k.sum[w][0] / n, k.cnt[w][0], k.mx[w][0] / 1e6, k.sum[w][1] / n, k.cnt[w][1], k.mx[w][1] / 1e6, dn, k.sum[w][2] / n,
+                     k.cnt[w][2], k.mx[w][2] / 1e6, k.sum[w][3] / n, k.cnt[w][3], k.mx[w][3] / 1e6, cp, mb, gbs, k.cnt[w][4], k.mx[w][4] / 1e6, k.kmrd[w],
+                     k.overflow ? " OVERFLOW" : "");
+        for (int q = 0; q < KT_NCAT; ++q) {
+            k.sum[w][q] = 0;
+            k.cnt[w][q] = 0;
+            k.mx[w][q] = 0;
+        }
+        k.bytes[w] = 0;
+        k.kmrd[w] = 0;
+        k.windows[w] = 0;
+    }
+    k.overflow = false;
+}
+
 void Engine::rows_upload(CardBuf& b, int T) {
+    ktime_window_begin(b);   // FNX_KTIME: re-arm the counter slots ahead of this window's kernels
     ck(cudaMemcpyAsync(b.R, h_.R0, (size_t) T * D * 4, cudaMemcpyHostToDevice, b.st), "R0");
     ck(cudaMemcpyAsync(b.ple_emb, h_.ple, (size_t) T * N * 4, cudaMemcpyHostToDevice, b.st), "ple");
 }
@@ -1835,6 +1951,7 @@ void prof_mark(CardBuf& b, int kind) {
 }
 
 void prof_collect(int T) {
+    ktime_collect(T);   // FNX_KTIME: read the MoE/copy kernels' own %globaltimer slots back (independent of FNX_PROF)
     ProfState& p = prof_state();
     if (!p.on || p.kinds[T].size() < 2) return;
     const std::vector<int>& k = p.kinds[T];

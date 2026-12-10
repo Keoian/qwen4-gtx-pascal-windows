@@ -5,9 +5,24 @@
 #pragma once
 
 namespace fnx {
+
+// FNX_KTIME (WP1): this launch's %globaltimer counter slot, as [start, end, bytes] — the kernel's true wall is
+// atomicMin(start)/atomicMax(end) over its blocks, the copy kernel adds its bytes. Null when FNX_KTIME is off or the
+// launch is not on the counters' card, and then the kernels' atomics are skipped (nothing changes without the flag).
+// Categories: 0 gu phase 1, 1 gu phase 2, 2 down phase 1, 3 down phase 2, 4 the cache copy. Defined in engine.cu
+// (the window machinery's TU); the declaration must match it.
+unsigned long long* ktime_slot(int cat);
+
 namespace {
 
 using namespace strata::kernels::p100f::iqg;
+
+// FNX_KTIME: %globaltimer in ns — the same read k_prof_stamp uses (engine.cu)
+__device__ __forceinline__ unsigned long long kt_now() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
 
 template <int TY> inline constexpr int kGrW = (kGrBytes<TY> + 3) / 4;
 #ifndef FNX_ROW_G
@@ -168,6 +183,7 @@ struct RowArgs {
     float* tk_part;
     int tk_hdr, tk_y0, tk_n;
     unsigned* werr;
+    unsigned long long* kt;   // FNX_KTIME: this launch's counter slot [start, end, bytes]; null when the flag is off
 };
 
 // one run of the row: its 32 weights, then each token's sum. On the IQ gate|up types the products stay on the grid's small integers and the
@@ -293,6 +309,7 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
     constexpr int RUNS = kRunsGr<TY>, GB = kGrBytes<TY>;
     extern __shared__ uint4 tab[];
     const int tid = int(threadIdx.x), ji = int(blockIdx.y);
+    if (a.kt && tid == 0) atomicMin(&a.kt[0], kt_now());   // FNX_KTIME: the kernel's true wall starts here
     if (a.tk_n && ji >= a.tk_y0) {   // FNX_CPU_TAKE1=3: a staged row of the CPU path (k_cpu_take's steps)
         if (blockIdx.x != 0) return;
         unsigned* dv = const_cast<unsigned*>(a.tk_dev);
@@ -392,6 +409,7 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
         for (int k = 0; k < TT; ++k)
             if (k < n) a.Y[size_t(__ldg(&J->out[k])) * N + row] = s[k];
     }
+    if (a.kt && tid == 0) atomicMax(&a.kt[1], kt_now());   // FNX_KTIME: the true wall ends here (blocks that returned above exited earlier)
 }
 
 template <int TY, int BT, int G = kRowG<TY>>
@@ -699,6 +717,10 @@ __global__ void __launch_bounds__(RB * 32) k_moe_rows_d(RowArgs a) {
     uint4* xs = sm;              // [TT][8 runs][5]: 64 B and 16 B of padding a run
     uint4* wsm = sm + TT * 40;   // Q6_K: the block's rows
     const int tid = threadIdx.x, lane = tid & 31, ji = blockIdx.y;
+    if (a.kt && tid == 0) {   // FNX_KTIME: the true wall; the slot's bytes word counts this kernel's launches (its slots carry no bytes)
+        atomicMin(&a.kt[0], kt_now());
+        if (blockIdx.x == 0 && ji == 0) atomicAdd(&a.kt[2], 1ull);
+    }
     if (ji >= *a.njobs) return;
     const Job* const J = a.jobs + ji;
     const int we_i = __ldg(&J->w);
@@ -809,6 +831,7 @@ __global__ void __launch_bounds__(RB * 32) k_moe_rows_d(RowArgs a) {
         }
         if (c == 0) a.Y[__ldg(&J->out[k]) * a.N + row] = s;
     }
+    if (a.kt && tid == 0) atomicMax(&a.kt[1], kt_now());   // FNX_KTIME: the true wall ends here
 }
 template <int TY, int RB>
 void rows_d_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
@@ -949,6 +972,9 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
     a.phase = phase;
     a.ldcg = rows_ldcg();
     a.wdone = phase == 2 ? done : nullptr, a.wwant = want, a.wlist = list, a.wlayer = layer, a.werr = err;
+    // FNX_KTIME (WP1): this launch's counter slot — gate|up (the long rows, K >= 1024) and down (the short ones) apart, by phase;
+    // phase 0 counts as phase 1 (the resident experts of the non-overlap path). k_moe_rows_d's launches land in the down slots too.
+    a.kt = ktime_slot(A.n_in >= 1024 ? (phase == 2 ? 1 : 0) : (phase == 2 ? 3 : 2));
     if (phase == 1 && g_row_take.n > 0)
         a.tk_dev = g_row_take.dev, a.tk_stage = g_row_take.stage, a.tk_part = g_row_take.part, a.tk_hdr = g_row_take.hdr, a.tk_y0 = njobs_cap, a.tk_n = g_row_take.n;
     switch (A.type) {
@@ -1000,9 +1026,14 @@ __global__ void __launch_bounds__(32) k_jobs_split(Job* gu, Job* dn, const int* 
     }
 }
 // k_cache_copy (kernels.cu) on few blocks: beside the row kernels, and a card's PCIe takes no more anyway
-__global__ void k_cache_copy_side(ExpertCache ec, int p, const int* list, size_t gu_bytes, size_t dn_bytes) {
+__global__ void k_cache_copy_side(ExpertCache ec, int p, const int* list, size_t gu_bytes, size_t dn_bytes, unsigned long long* kt) {
     const int n = list[0];
     const size_t ug = gu_bytes / 16, per = ug + dn_bytes / 16;
+    // FNX_KTIME: the copy's true wall and its bytes — the in-context GB/s the interleave probe could not give
+    if (kt && blockIdx.x == 0 && threadIdx.x == 0) {
+        atomicMin(&kt[0], kt_now());
+        if (n > 0) atomicAdd(&kt[2], (unsigned long long) n * (gu_bytes + dn_bytes));
+    }
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < (size_t) n * per; i += (size_t) gridDim.x * blockDim.x) {
         const int k = (int) (i / per);
         const size_t o = i % per;
@@ -1011,6 +1042,7 @@ __global__ void k_cache_copy_side(ExpertCache ec, int p, const int* list, size_t
         if (o < ug) reinterpret_cast<uint4*>(at)[o] = reinterpret_cast<const uint4*>(ec.host_gu[g])[o];
         else reinterpret_cast<uint4*>(at + ec.dn_off[p])[o - ug] = reinterpret_cast<const uint4*>(ec.host_dn[g])[o - ug];
     }
+    if (kt && blockIdx.x == 0 && threadIdx.x == 0) atomicMax(&kt[1], kt_now());   // FNX_KTIME: the copy's wall ends here
 }
 // the last `count` slots of pool p lent to the prompt path (their experts back to their host copies, ref 3) or given back empty (ref 0: the first misses take them; FNX_PF_REFILL gives them back full instead, Engine::pf_refill_start)
 __global__ void __launch_bounds__(256) k_tail_slots(ExpertCache ec, int p, int count, bool lend) {
@@ -1117,7 +1149,7 @@ void p100_cache_copy(int layer, size_t gu_stride, size_t dn_stride, const Expert
         throw std::runtime_error("p100_cache_copy: the layer's experts are not its pool's size");
     static const int blocks = [] { const char* e = std::getenv("FNX_COPY_BLOCKS"); return e ? std::atoi(e) : 40; }();
     static const int threads = [] { const char* e = std::getenv("FNX_COPY_THREADS"); return e ? std::atoi(e) : 256; }();
-    k_cache_copy_side<<<blocks, threads, 0, (cudaStream_t) st>>>(ec, p, list, gu_stride, dn_stride);
+    k_cache_copy_side<<<blocks, threads, 0, (cudaStream_t) st>>>(ec, p, list, gu_stride, dn_stride, ktime_slot(4));   // 4: the copy's counter slot (FNX_KTIME)
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("p100_cache_copy: ") + cudaGetErrorString(e));
 }
