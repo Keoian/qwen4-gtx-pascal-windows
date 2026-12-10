@@ -89,20 +89,47 @@ presence_penalty 1.5 when the output degrades.
 
 ## Status (the plan's gates)
 
-Updated 8 Dec 2026. The plan and the per-session hand-off live outside the repository
+Updated 10 Dec 2026 (WP25 pass-5: wave-4 integrated — **WP22's re-gate (8/8 PASS — the VOID section resolved)**,
+**WP23's default flip (the full stack is the compiled-in default)**, WP24's durable split-GGUF home for the eval
+gate, WP25's commit+push of the working tree; WP6 pass-4 had integrated wave-3: WP14's probe-shape fix, WP15's
+dead levers, WP16/16b's knob matrix, WP17's prefill 8x, WP18's real-text reference + the collapse finding, WP19's
+decode attribution, **WP20's collapse root cause + fix**, WP21's permanent eval gate; pass-3 had integrated
+wave-2: WP8/WP9/WP10/WP13; pass-2 wave-1: WP1/WP4/WP5/WP7; see the Ledger at the top of the plan/hand-off). The plan and the per-session
+hand-off live outside the repository
 (`C:\Users\Faile\.opencode\plan\qwen4-pascal-1070-plan.md` and `qwen4-pascal-1070-HANDOFF.md`);
-run logs and probe
-output are in `%TEMP%\opencode\`. Where a gate below cites evidence, that is where the evidence is.
+run logs and probe output were in `%TEMP%\opencode\` — **volatile, wiped on reboot**; since 2026-12-09 the record
+is preserved at `C:\git\ai\orchestration\evidence\` (local-only; its `INDEX.md` maps every file to the claim it
+backs, with a LOST section — `agent-ref-trees.md` and `handoff_trace_f1\` were gone before preservation).
+Where a gate below cites evidence, that is where the evidence is.
+
+**The wave-3 correctness event (read this before quoting any pre-10-Dec decode number):** WP18's llama.cpp
+reference exposed that the engine's greedy **collapsed on real prompts in every config** (bench output was
+`95726` repeated; every test to that point used synthetic ids). WP20 root-caused it to the port's 1-card
+`ring_sum` identity (commit `bcdc386`): it made each decode window's MoE round a pure no-op, but the expert
+weighted-sum **fold** only existed inside the 2-card ring kernels — so on one card **nothing ever wrote `bo_f`**
+and every window lost every layer's FFN output (the prompt path was unaffected: `k_pfr_addend` runs before the
+exchange on every card count). **Fixed by `k_moe_fold`** (kernels.cu, 1-card branch — the
+`k_pfr_addend`/`ring_x` math; always on, not a knob). Gate: 21-prompt teacher-forced top-1 **23.19% → 97.05%**;
+bench with the recommended flags **260.1 reading / 44.3 writing tok/s**. Consequence for the record: **all
+pre-WP20 decode-side parity/quality claims are VOID** — and **WP22's official re-gate then resolved that VOID
+section: 8/8 knob configs PASS the ≥90% gate on the fixed binary** (96.68-97.05% top-1; the spread vs default is
+the near-tie fp class; `FNX_DRAFT_SKIP` measured inert — do not adopt; `FNX_OVER_T1` stays opt-in). **WP23 then
+made the full stack the compiled-in default** (user-approved): the no-env build gates **96.90%** and benches
+**269.6-273.3 reading / 43.9-44.0 writing** (synthetic) and **217.9 / 19.5** (real text, drafts 68/173). The
+off-values that reproduce the pre-WP23 engine exactly: `FNX_ROWS_F32=0 FNX_ROWS_GU_G=0` (or `2`) `FNX_PF_F32=0
+FNX_PF_JOBV=0` (`docs/SWITCHES.md` names them per flag). WP24 gave the gate's 25.33 GiB split GGUF a durable home
+(`C:\git\PolyStrata-data\models\qwen4-35B-A3B-UD-Q2_K_XL-split-llamacpp\` — no longer volatile `%TEMP%`).
 
 | Gate | State |
 |---|---|
-| Windows build, sm_61, one card (R1 build half) | **done** — `build\split\strata-split-1.exe` current with HEAD, all 90 targets (nvcc 12.9.1 + MSVC 14.44 + Ninja) |
-| CPU parity tests on Windows (`split_cpu_experts_test`, `split_cpu_exact_test`, …) | **10/10** against the current binaries (2026-12-08 18:44, `%TEMP%\opencode\ctest_flush.log`, 29.85 s; `split_cpu_exact_test` 27.4 s of it). Verified with the diagnostic patch in `p100_dma.cuh` applied, which no test exercises |
+| Windows build, sm_61, one card (R1 build half) | **done** — the current `build\split\strata-split-1.exe` (sha256(16) 0D80FF643877CAED, 10 Dec 07:04) is **WP23's defaults-flipped rebuild**: HEAD `4d4b25d` engine + the wave-1/2/3 edits (**committed by WP25**: WP1 `FNX_KTIME`, WP9 `FNX_OVER_T1`, WP10 `FNX_ROWS_GU_G`, WP13 `FNX_ROWS_F32`, WP17 `FNX_PF_F32`, WP19 `FNX_DRAFT_SKIP`/`FNX_Q8S_R4_T`, WP20 `k_moe_fold` — the correctness fix, always on — and **WP23's four default flips: the full stack is compiled in**; `FNX_OVER_T1`/`FNX_DRAFT_SKIP`/`FNX_Q8S_R4_T` stay default OFF): build green, all 90 targets (nvcc 12.9.1 + MSVC 14.44 + Ninja; `orchestration\logs\wp23-run\build.log`) |
+| CPU parity tests on Windows (`split_cpu_experts_test`, `split_cpu_exact_test`, …) | **10/10 (27.85 s) against the WP23 defaults-flipped build**, no env (`logs\wp23-run\ctest-default.txt`); `cpu_exact_gpu_test` (not a ctest member) bit-for-bit in **all four regimes** (new default fp32+G4 — the gate; F32=0; pre-WP23; F32=1+G0); before it, 10/10 against the WP20 fixed build and flag-off AND flag-on against WP19's build and the wave-2 rebuild (WP13). The earlier 10/10 (2026-12-08 18:44 build, `ctest_flush.log`, 29.85 s) is preserved at `orchestration\evidence\`. **None of the ten tests exercises real-prompt output quality** — that gap is closed by the eval gate below, not by ctest |
+| **Real-text quality gate (new, WP21/WP20; re-gated WP22)** | **built, proven, and re-gated** — `scripts\win\eval_gate.ps1`: 21 real prompts (WP18's set) vs a llama.cpp CPU fp32 reference (cache `scripts\win\eval_ref\`, sha256-manifested; the reference's 25.33 GiB split GGUF lives at its durable home `C:\git\PolyStrata-data\models\qwen4-35B-A3B-UD-Q2_K_XL-split-llamacpp\` — WP24), tokenizer `scripts\win\eval_tok\` (104 verify checks), any `-EnvSet` flags, aggregate teacher-forced top-1 ≥ 90% or exit 1; `bench_text.ps1` for real-text speed/acceptance. The gate FAILED the pre-fix binary (23.19%, correctly); **WP22's official re-gate on the fixed binary: 8/8 configs PASS (96.68-97.05%)**, and **the default build (WP23's flip, no env) gates 96.90% / KL 1.085e-02** — at the four off-values it reproduces the pre-WP23 default exactly (97.05%). Mandatory for every future engine change |
 | Engine serves a request on one card (R1) | **green** — Q2_K_XL loaded (553.8 s cold, 187.3 s warm), `READY 4096`, prompt + generations, MTP drafting engaged (`first_light\`, `dma0\`) |
 | mmap shim on 24 GB+ shards (R3) | **green** — 16.16 GB shard read at 0.92-1.03 GB/s through the page-cache path, the 11.5 GB engram locked in RAM in 18.7 s |
 | CUDA graphs under WDDM (R2) | **partly** — warm-up and GEN windows capture and run, no capture failure, `launch 0.2 ms` a round. Formally open until the speed work closes it |
-| The decode path is not stalled | **open — this is the blocker.** One `k_dma_wait` times out per layer (40 × the 4e9-cycle budget ≈ 81.6 s), so `FNX_P100_DMA=1` runs at 0.0 tok/s; the interim path (`FNX_P100_DMA=0`, `scripts\win\dma0.ps1`) serves at **8.9 tok/s**. **Re-assessed 2026-12-09 (see the Ledger at the top of the plan/hand-off, the single source of truth):** the earlier claim "a fix is worth 8.9 → ~20 tok/s because the FFN is the 12 GB/s wall, so Phase 4 is first" is **withdrawn**. `scripts\win\probe_ffn.cu` measures the real FFN kernels at **~70 GB/s standalone**; the profile's 12 GB/s was **copy-kernel contention miscounted into the FFN buckets** (buckets are wall spans between window-stream stamps). The real interim wall is the copy mechanism (`p100_cache_copy` 0.9 GB/s vs `cudaMemcpyAsync` 12.8 GB/s, which overlaps compute), and the DMA=1 no-service does **not** reproduce in any isolated test (S1-S12, `--interleave`, `--selflock` all clean; emulated-memop self-lock rejected) — it is **emergent to the full engine**. Next instrument is in-engine: a real-stream account + a globaltimer build. Two bounded wins banked regardless: interim `p100_cache_copy`→`cudaMemcpyAsync`, and the memop→copy doorbell (3.7x on the primitive) |
-| Baseline bench vs the Tiel tuned bar (~40 tok/s writing, ~630-700 prompt reading) | **not run** — `scripts\win\bench.ps1` exists, has never been run, and as written uses `FNX_P100_DMA=1`, which stalls |
+| The decode path is not stalled | **open — this is the blocker.** One `k_dma_wait` times out per layer (40 × the 4e9-cycle budget ≈ 81.6 s), so `FNX_P100_DMA=1` runs at 0.0 tok/s; the interim path (`FNX_P100_DMA=0`, `scripts\win\dma0.ps1`) serves at **8.9-9.4 tok/s** on the pre-wave-2 default bits (bench: 11.9 writing @ 4096 ctx; **23.5 with `FNX_ROWS_F32=1`**; **44 writing — the no-env default since WP23** — see the bench row). **Re-settled 2026-12-09 by in-engine measurement (WP1, `FNX_KTIME=1`):** the earlier "the FFN is the 12 GB/s wall" claim *and* its "mis-attributed buckets" rebuttal are both dead — the profiler's gu/down buckets **are** the true kernel walls, and in context the FFN kernels run at **~13 GB/s = 48% of the T=1 window**. **Wave-2 closure (9 Dec):** WP8 root-caused that rate — there is **no in-context slowdown** (the standalone baseline ran `job.n=0`, load-only); the kernels are **HFMA2-chain-bound on GP104's slow FP16 pipe**, and `FNX_ROWS_F32=1` (opt-in) removes the bound: FFN 31.7→9.9 ms per T=1 round, writing +88%. WP9 identified the "cache" bucket (~17 ms at T=1) as the **uninstrumented `moe_cache` expert copy on the window stream** (212 MB/round at 13.0 GB/s); `FNX_OVER_T1=1` (opt-in) hides it (window −10%). The copy kernel is **not** the wall: 12.9-13.0 GB/s in context (the interleave probe's "0.9 GB/s" was an artefact). The DMA=1 no-service still does **not** reproduce in any isolated test (S1-S12, `--interleave`, `--selflock` all clean; emulated-memop self-lock rejected) — it is **emergent to the full engine**. Evidence: `orchestration\logs\wp1-ktime.md`, `wp1-run\`, `wp8-ffn-slowdown.md`, `wp9-cache17.md`, `wp13-ffn-f32.md` |
+| Baseline bench vs the Tiel tuned bar (~40 tok/s writing, ~630-700 prompt reading) | **run 9 Dec (WP4)** — first baseline: **34.4 tok/s reading** (512 tok / 14,889 ms) / **11.9 tok/s writing** (128 / 10,742 ms), greedy, 4096 ctx, `FNX_P100_DMA=0` + `FNX_CPU_EXPERTS=1`; min free RAM 2 MiB. Vs the Tiel bar: a **record, not pass/fail** — 4096 ctx is the 8 GB card's ceiling. `bench.ps1` had two latent bugs (unused `$Ctx`; a parse-section `-f` precedence trap); both fixed. *Progression since: 34.5/23.5 with `FNX_ROWS_F32=1` (WP13); 34.5/25.4 with F32+GU_G=4 (WP16); 260.1 / 44.3 with the full recommended set on the WP20-fixed build (`logs\wp20-run\bench-wp20.txt`); **269.6-273.3 / 43.9-44.0 no-env on the WP23 defaults-flipped build** (`logs\wp23-run\`, bench ×2) — writing **over** the ~40 bar on the default bits, reading ~2.5x under. Real text: 217.9 read / 19.5 write, drafts 68/173 (WP23 bench_text).* Evidence: `orchestration\logs\wp4-baseline.md`, `wp4-run\`, `logs\wp20-run\`, `logs\wp23-run\` |
 | Tier 1 tricks (multi-token AVX2 dots, HFMA2 Split-K attention, fused Qwen4 experts) | pending — zzzprojectpage's kernels, plus the sm_61 pack below |
 
 ## The WDDM hand-off (the live problem)
@@ -217,13 +244,30 @@ such site is `#if NCARD == 2`), so there is no working memop user here to compar
 
 ## What fixing the hand-off can buy (the bytes per token)
 
-> **⚠ Under reassessment (2026-12-09 ~01:20).** The FFN ceilings in this section (~12 GB/s, and the ~20 tok/s that
-> follows from them) were derived from the engine's profile buckets, which are **wall-clock spans between window-stream
-> stamps** and were shown to count other streams' **copy-kernel** work into `gu`/`down`. The real FFN kernels measure
-> **~70 GB/s standalone** (`scripts/win/probe_ffn.cu`); the copy path is the actual interim wall. Keep the *staged-bytes*
-> measurements here (~270 MB/token PCIe, protocol-served-correctly findings) — those hold — but do **not** quote the FFN
-> rates or any ceiling until the `.108` round-account rewrites this section. The settled/open/dead summary is the Ledger
-> at the top of the plan/hand-off.
+> **⚠ Re-assessed 2026-12-09 with measured numbers (WP1 `FNX_KTIME`; supersedes both the original FFN ceilings
+> and their ~01:20 withdrawal).** The withdrawal said the FFN rates were mis-attributed bucket artefacts; the
+> in-engine globaltimer measurement now shows the buckets **are** the true kernel walls — and the kernels really
+> do run at **~13 GB/s in context** (gu_true 20.2 ms/round at T=1 = 5.2x the 3.9 ms standalone, with **zero copy
+> launches** in that window). So this section's original ~12 GB/s FFN figure was, coincidentally, close to the
+> measured in-context rate. What changes is the interpretation: the FFN is the largest term (**48% of the T=1
+> window**, 31.4 ms of 65.7 ms); the copy kernel is **not** the wall (12.9-13.0 GB/s in context; 0 bytes at
+> T=1); and the "~20 tok/s" ceiling arithmetic below must absorb the unexplained "cache" bucket (~17 ms at T=1,
+> zero copy — wave-2 WP9) before it can be quoted as a ceiling. The staged-bytes measurements (~270 MB/token
+> PCIe worst-ish case, dedup + resident-skip; the protocol-served-correctly findings) stand. The
+> settled/open/dead summary is the Ledger at the top of the plan/hand-off.
+>
+> **⚠ Wave-2 update (9 Dec, WP6 pass-3 — WP8/WP9/WP13).** Two of that banner's readings are themselves
+> superseded: (1) the "5.2x the standalone" FFN gap **was a baseline artefact** — every standalone FFN number
+> ran `job.n=0` (load-only); at the engine's job shape the kernels run the same speed standalone and in context
+> and are **HFMA2-chain-bound** on GP104's slow FP16 pipe (WP8; all memory-side hypotheses measured dead).
+> (2) "Zero bytes copied at T=1" was true only of the *instrumented* kernel — the `moe_cache` copy on the window
+> stream moves 212 MB/round there (WP9), which is exactly the "cache" bucket. Both terms now have opt-in fixes
+> in the working tree: **`FNX_ROWS_F32=1`** takes the T=1 FFN from 31.7 to **9.9 ms** (bench writing
+> 12.5 → **23.5 tok/s**, parity exact *(pre-`k_moe_fold`; VOID since resolved by WP22's re-gate — see Status above)*),
+> and **`FNX_OVER_T1=1`** hides the T=1 copy (window −10%). For the
+> arithmetic below that means the FFN term of the `max(FFN, bus)` is no longer ~32 ms — with `FNX_ROWS_F32` the
+> ~32 ms PCIe term dominates it, so a served mid-window pipeline's ceiling now rests on the copy channel alone.
+> The DMA=1 stall that blocks that channel is untouched by all of this.
 
 
 
@@ -267,15 +311,18 @@ dies by — but the demand is **not** the worst case I first multiplied. The tra
 
 The engine deduplicates and does not stage what is already resident, so **only ~65 % of the layers ask for anything**
 (35 % of the lists the window wanted were never posted, and no logged list has `n = 0`) and a list averages 3.6
-experts, not 8. The number to design against is **~270 MB of PCIe per token**, not 401 MB:
+experts, not 8. The number to design the *staging path* against is **~270 MB of PCIe per token**, not the 401 MB
+worst case. Keep the two figures apart — they answer different questions (clarified 9 Dec; the hand-off's Ledger
+ordered this pass, as the two had been conflated):
 
 | | |
 |---|---|
-| expert bytes per token, worst case all misses | 8 x 40 x 1.253 MB = 401 MB — **not what happens** |
-| expert bytes per token, measured | **~270 MB** |
-| the window's own compute at `T=1` | 48.7 ms — 17 ms not FFN + 32 ms of FFN reading VRAM at ~12 GB/s of its 253 |
+| expert bytes per token over **PCIe** (what staging moves), worst case all misses | 8 x 40 x 1.253 MB = 401 MB — **not what happens** |
+| expert bytes per token over **PCIe**, measured (dedup + resident-skip) | **~270 MB** |
+| expert bytes per token the FFN reads from **VRAM** (all 8×40 activations, resident + staged alike — the FFN reads them wherever they live) | the full **~401 MB** either way |
+| the window's own compute at `T=1` | 48.7 ms — 17 ms not FFN + 32 ms of FFN reading VRAM at ~12 GB/s of its 253 *(rate re-confirmed 9 Dec by ktime: the true in-context rate is ~13 GB/s and the FFN is 48% of the window — see the banner above)* |
 | what ~270 MB needs at the measured concurrent 7.4-9.4 GB/s | **29-36 ms — it fits inside the round** |
-| a perfectly served mid-window pipeline | 17 + max(32 FFN, 32 bus) ≈ 49 ms → **~20 tok/s** |
+| a perfectly served mid-window pipeline | 17 + max(32 FFN, 32 bus) ≈ 49 ms → **~20 tok/s** *(ceiling reading superseded — see the banner: the unexplained ~17 ms cache bucket and the measured in-context FFN wall must be added before this is quoted)* |
 | the same bytes staged *ahead of* the window, where nothing overlaps | 17 + 32 + 32 ≈ 81 ms → **~12 tok/s** |
 | today's `FNX_P100_DMA=0`, reading the same bytes inside the kernels in demand order | 112 ms → **8.9 tok/s**, measured |
 
@@ -308,7 +355,12 @@ What a round costs *without* the stall, from the same window's own profile (in
 Read together, these say three things, and they are the reason the effort now belongs somewhere else.
 
 **1. The FFN kernels are the first wall for every design, including `FNX_P100_DMA=0`.** `gu` + `down` read the
-from VRAM in 32 ms at `T=1` — ~12 GB/s of the card's ~253 GB/s. (From VRAM in every configuration: `cache_plan`
+from VRAM in 32 ms at `T=1` — ~12 GB/s of the card's ~253 GB/s. *(9 Dec: vindicated by direct in-engine
+measurement — WP1's ktime puts the true FFN wall at 31.4 ms / 48% of the T=1 window at ~13 GB/s in context; see
+the banner above.)* *(Wave-2, 9 Dec: the wall's cause is now measured — it is **not** the memory system: the
+kernels are HFMA2-chain-bound on GP104's slow FP16 pipe while the memory system hides underneath (WP8). The
+"3x there" this paragraph asks for has been delivered by `FNX_ROWS_F32=1` (opt-in): FFN 31.7 → 9.9 ms, a 3.2x —
+WP13.)* (From VRAM in every configuration: `cache_plan`
 points `ec.ep_gu[g]` at the slot the moment it claims it, `moe.cuh:182-184`, landed or not, which is also why a
 stalled window produces text at all.) A 3x there lifts the ceiling of *any* staging design to ~28 tok/s; nothing in
 the queue does.
@@ -318,7 +370,10 @@ path that already exists is worth **8.9 -> ~20 tok/s**, because its copies hide 
 fit (29-36 ms of bus against a 49 ms round). It needs one thing: the device to service that stream during a real
 round, which S1-S12 say it will and the engine says it does not. The ahead-of-window rewrite — a host-side predictor,
 a host slot allocator, `DmaFill` issued at `engine_common.cu:1078`, none of which exists today — gives up the
-overlap and lands at **~12 tok/s** for that cost.
+overlap and lands at **~12 tok/s** for that cost. *(9 Dec: the memop→copy doorbell — the other banked fix, 3.7x on
+the hand-off primitive — is parked as WP3: a real throughput win, never the stall's fix. The interim
+copy→memcpyAsync swap is parked too: WP1 measured the copy kernel at 12.9-13.0 GB/s in context, so there is no
+14x rate left to bank.)*
 
 **3. Past ~20 tok/s the hand-off stops mattering.** Wider windows are the next lever (48.7 → 33.0 ms/token from
 `T=1` to `T=3`, because ~17 ms of a round is fixed) but that is an MTP-acceptance question, and staging scales with
@@ -326,7 +381,12 @@ rows too (`TOPK` per row, `DMA_MAX` = `MAXT` * `TOPK` = 128, `p100_dma_box.cuh:5
 amortize: at `T=3`, 270 MB against a 33 ms/token round is again ~9 GB/s, the whole concurrent bus. **The order the
 numbers support is Phase-4 `gu`/`down` kernels first, the mid-window service second, an ahead-of-window feature
 last** — and Phase 4 first is likely to change the answer to the second question, because both are questions about
-what those two kernels do to the memory system while the copy engine is trying to write them.
+what those two kernels do to the memory system while the copy engine is trying to write them. *(9 Dec: this
+ordering is the one the ktime numbers resurrected — the FFN kernels are the window's largest term at ~13 GB/s in
+context, so kernel work (WP5's per-type `kRowG`, wave-2 WP10) leads again. Wave-2 close: WP10's `FNX_ROWS_GU_G`
+and WP13's `FNX_ROWS_F32` (the bigger lever — FFN −69%) both landed, opt-in; and WP8 measured the kernels as
+compute-bound, so the "they starve the memory system" half of this paragraph's speculation has no mechanism —
+the FFN win and the copy-channel question are now independent.)*
 
 **The shape of the remaining bug, stated as sharply as the data allows.** Not "the queue lags" and not "the bus is
 full": the same channel, in the same process, is served to a 1-2 list lag while the device has nothing else to run,
@@ -360,8 +420,11 @@ It is not our engine and it does not run here as-is:
   `C:\git\ai\strata-sm61-src`.
 
 What we take from it is measured knowledge for Phase 4, in particular the negative results, which are
-the expensive kind: **GU_NT512 hurts on sm_61, DENSE_F32 is a tie, NCM=4 is noise** — and their
-adopted sm_61 set (`KQ_EXPERT_SM60`, `KQ_DENSE_SM60`, `PATTN_SM60`, `SELECT_SIMT=2`, `KQ256`,
+the expensive kind: **GU_NT512 hurts on sm_61, DENSE_F32 is a tie, NCM=4 is noise** — and a fourth, measured
+here 9 Dec (WP13): their **s16x2 IMAD/`__dp4a` dot route is 3.5x slower than a plain fp32-accumulate dot** at
+this kernel's operating point (0.349 vs 0.099 ms, T=1 n=8) and flips 1/8 of rows' argmax (it needs the pack's
+q8_1 int8 activations) — on GP104 the fp32 pipe is full-rate, so fp32 accumulation is the escape from the FP16
+pipe, not integer dots. Their adopted sm_61 set (`KQ_EXPERT_SM60`, `KQ_DENSE_SM60`, `PATTN_SM60`, `SELECT_SIMT=2`, `KQ256`,
 `HC_Q8`, `LFUSE`, `DF2_HEAD_Q4`; `sm61/build-flags-sm61.txt`, `sm61/docs/SPEED-NOTES.md`). A 1080 Ti
 and a 1070 share the architecture, not the memory budget, so the flags inform our tuning and their
 numbers stay theirs.
