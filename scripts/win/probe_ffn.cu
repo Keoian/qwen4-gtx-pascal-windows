@@ -16,6 +16,13 @@
 // ksigns_iq2xs[], kvalues_iq4nl[], iq1s_grid_gpu[]) device constants, and the engine's GgmlType enum (gguf.hpp:25), NOT llama.cpp's.
 // Build: after vcvars64, nvcc -arch=sm_61 -O3 -std=c++17 -Wno-deprecated-gpu-targets --ptxas-options=-v probe_ffn.cu -lcuda (flags in mkffn.bat).
 // Run with no engine loaded (Get-Process strata-split-1 empty). --diag prints occupancy / regs / shared / device props.
+// --sweep (WP5): the decode operating point (T=1, n=8) for gu/down only, one SWEEP line per (G, kernel, T) + an OCC line
+// with regs/occupancy; FNX_ROW_G is compile-time, so mkffn.bat rebuilds the probe per G in {1,2,4,8} and runs --sweep on each.
+// WP14 (9 Dec 2026): the default workload is now the engine's shape - every job carries job.n = T tokens (the engine's
+// router gives every job n >= 1: moe.cuh:538; T=1 -> 8 distinct experts x 1 token). WP8 measured that the old job.n = 0
+// default (weights load+decode, token path skipped via row_run's `if (k >= n) continue`) is a different workload the
+// engine never runs: gu 0.099 ms load-only vs 0.50-0.62 ms at the engine's operating point. --n0 keeps the old shape
+// as an explicitly labelled legacy mode (the pre-WP14 baseline's numbers, for continuity only).
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -113,6 +120,14 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
 
 using namespace fnx;
 
+// WP5 (FFN sweep, 9 Dec 2026): p100_moe_rows.cuh declares fnx::ktime_slot (WP1's FNX_KTIME instrumentation);
+// the engine defines it in engine.cu, which this probe does not link. Null here: the kernels' ktime atomics are
+// skipped (a.kt null), i.e. the probe always measures the kernels with the instrumentation off — the same
+// behaviour as the engine without FNX_KTIME. If the header's declaration ever goes away, drop this stub.
+namespace fnx {
+unsigned long long* ktime_slot(int) { return nullptr; }
+}
+
 static void check(cudaError_t e, const char* where) {
     if (e != cudaSuccess) { std::fprintf(stderr, "cuda error %s: %s\n", where, cudaGetErrorString(e)); std::fflush(stderr); std::exit(2); }
 }
@@ -126,6 +141,12 @@ struct Cell {
     double ms;
     double gb;
 };
+
+// WP14: workload shape. false (default) = the engine's shape: every job runs the token path for all T window
+// tokens (job.n = T; exactly the engine at T=1, where the router gives 8 distinct experts x 1 token each).
+// true (--n0) = the legacy weights-only shape (job.n = 0: loads + decodes weights, skips the token path),
+// kept for continuity with the pre-WP14 baseline; the engine never runs it (WP8).
+static bool g_job_n0 = false;
 
 // bench one expert type over Ts (tokens) x ns (experts per launch). Returns cells[ti*nN+ni].
 static std::vector<Cell> bench(int ty, const char* name, int n_out, int n_in, size_t row_bytes, const int* Ts, int nT, const int* ns, int nN) {
@@ -154,10 +175,11 @@ static std::vector<Cell> bench(int ty, const char* name, int n_out, int n_in, si
     float* Y = nullptr; check(cudaMalloc(&Y, size_t(maxT) * n_out * sizeof(float)), "alloc Y");
     std::printf("  alloc x,Y (n_out=%d n_in=%d)\n", n_out, n_in); std::fflush(stdout);
 
-    // jobs: maxN on host, copied per n. Each job = one expert over T tokens; y[k]=k, out[k]=k.
+    // jobs: maxN on host, copied per (T, n) cell. Each job = one expert; y[k]=k, out[k]=k. The per-job token
+    // count (job.n) is set per T below (WP14): engine shape job.n = T, legacy --n0 job.n = 0.
     std::vector<Job> hj(maxN);
     for (int e = 0; e < maxN; e++) {
-        hj[e].w = e; hj[e].n = 0;
+        hj[e].w = e;
         for (int k = 0; k < MAXT; k++) { hj[e].y[k] = k; hj[e].out[k] = k; }
     }
     Job* dj = nullptr; check(cudaMalloc(&dj, maxN * sizeof(Job)), "alloc jobs");
@@ -169,6 +191,14 @@ static std::vector<Cell> bench(int ty, const char* name, int n_out, int n_in, si
     std::vector<Cell> cells(size_t(nT) * nN);
     for (int ti = 0; ti < nT; ti++) {
         const int T = Ts[ti];
+        // WP14: the engine's jobs always carry n >= 1 tokens (moe.cuh:538: job.n = the expert's routed-token
+        // count; T=1 -> 8 distinct experts x 1 token). Default: every job processes all T window tokens
+        // (job.n = T; the kernel caps at min(TT, n) and y[k]=k keeps every token row valid). At T>1 the engine
+        // spreads the same TOPK*T pairs over more distinct experts than this grid's n column reaches - job.n=T
+        // keeps the per-launch pair total n*T == TOPK*T at n=TOPK, and is exactly the engine at T=1.
+        // --n0 restores job.n = 0 (the load-only shape the engine never runs).
+        const int jn = g_job_n0 ? 0 : std::min(T, MAXT);
+        for (int e = 0; e < maxN; e++) hj[e].n = jn;
         for (int ni = 0; ni < nN; ni++) {
             const int n = ns[ni];
             cudaMemcpy(dj, hj.data(), size_t(n) * sizeof(Job), cudaMemcpyHostToDevice);
@@ -202,7 +232,9 @@ static std::vector<Cell> bench(int ty, const char* name, int n_out, int n_in, si
         for (int ni = 0; ni < nN; ni++) std::printf("  %9.2f", cells[size_t(ti) * nN + ni].gb);
         std::printf("\n");
     }
-    std::printf("  (GB/s = weight bytes / median ms; weight-bound at T=1, grows compute as T rises)\n");
+    std::printf("  (GB/s = weight bytes / median ms. WP14 workload: %s)\n",
+                g_job_n0 ? "job.n=0 LEGACY load-only - a weights-only rate, NOT the engine's workload"
+                         : "job.n=T engine shape - at the decode point the kernel is HFMA2-bound (WP8), so this is the weight-stream rate under real compute");
 
     cudaFree(w); cudaFree(xh); cudaFree(Y); cudaFree(dj); cudaFree(dnjobs);
     return cells;
@@ -215,6 +247,78 @@ static double cell_ms(const std::vector<Cell>& c, int T, int n, const int* Ts, i
                 if (ns[ni] == n) return c[size_t(ti) * nN + ni].ms;
     return -1.0;
 }
+
+// ----------------------------------------------------------------------------
+// WP5 --sweep mode (9 Dec 2026): the FNX_ROW_G lanes-per-row sweep. FNX_ROW_G is compile-time
+// (p100_moe_rows.cuh:13-16, kRowG<TY> = FNX_ROW_G for the IQ types), so the sweep is a rebuild sweep:
+// mkffn.bat builds this probe once per G in {1,2,4,8} and runs --sweep on each build. This mode benches
+// only the decode operating point (T=1, n=8) of the three expert types this model actually runs
+// (gu IQ3_XXS TY=18, down IQ3_S TY=21, down IQ4_XS TY=23) through the real launcher, and prints one
+// machine-greppable SWEEP line per (G, kernel, T) plus an OCC line with the launch shape and the
+// kernel's registers/occupancy as CUDA reports them for this build (the ptxas -v numbers are in the
+// build log mkffn.bat keeps). The helpers live in namespace fnx so the header's anonymous-namespace
+// symbols (k_moe_rows, kRowG, TabU) resolve unqualified.
+// ----------------------------------------------------------------------------
+namespace fnx {
+
+// resources + achieved occupancy of the T=1, BT=256 (FNX_ROWS_BT default) launch the sweep measures
+template <int TY>
+static void sweep_regs(const char* name, int N, int njobs, int sms) {
+    constexpr int G = kRowG<TY>;
+    constexpr int BT = 256;
+    constexpr int smem = int(TabU<TY>::n) * 16;   // rows_launch_bt: the staged tables are the kernel's dynamic smem
+    cudaFuncAttributes attr{};
+    const cudaError_t ea = cudaFuncGetAttributes(&attr, (const void*)&k_moe_rows<TY, 1, BT, G>);
+    int blocks = 0;
+    const cudaError_t eb = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, (const void*)&k_moe_rows<TY, 1, BT, G>, BT, size_t(smem));
+    const int gx = (N + BT / G - 1) / (BT / G);   // rows_launch_bt's grid.x; grid.y = njobs
+    const int total = gx * njobs;
+    const double waves = (blocks > 0 && sms > 0) ? double(total) / double(blocks * sms) : 0.0;
+    std::printf("OCC G=%d kernel=%s ty=%d TT=1 BT=%d regs=%d smem=%dB attr_err=%d occ_err=%d blocks_per_sm=%d thr_per_sm=%d grid=(%d,%d)=%d bl waves=%.2f\n",
+                G, name, TY, BT, attr.numRegs, smem, int(ea), int(eb), blocks, blocks * BT, gx, njobs, total, waves);
+    std::fflush(stdout);
+}
+
+// the --diag launch line, computed instead of hardcoded (the old text said BT=128 G=8 regardless of the build)
+static void diag_launch() {
+    const char* e = std::getenv("FNX_ROWS_BT");
+    const int bt = e ? std::atoi(e) : 256;   // rows_bt's default
+    std::printf("  launch (rows_launch, phase 1): BT=%d (FNX_ROWS_BT), lanes/row kRowG: TY18=%d TY21=%d TY23=%d (FNX_ROW_G, compile-time), rows/block=BT/G\n",
+                bt, kRowG<18>, kRowG<21>, kRowG<23>);
+    const int gx_gu = (1024 + bt / kRowG<18> - 1) / (bt / kRowG<18>);
+    const int gx_dn = (2048 + bt / kRowG<21> - 1) / (bt / kRowG<21>);
+    std::printf("  grid @ n=8,T=1: gu TY=18 (%d,8)=%d bl  down TY=21/23 (%d,8)=%d bl\n", gx_gu, gx_gu * 8, gx_dn, gx_dn * 8);
+}
+
+static void run_sweep() {
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, 0) != cudaSuccess) { std::printf("cudaGetDeviceProperties failed\n"); return; }
+    std::printf("\n=== --sweep: FNX_ROW_G lanes-per-row at the decode operating point (T=1, n=8; WP14 job.n=T, the engine's shape) ===\n");
+    std::printf("SWEEP build: kRowG TY18=%d TY21=%d TY23=%d (compile-time FNX_ROW_G), BT=256 (FNX_ROWS_BT default), phase 1, device %s, %d SMs\n",
+                kRowG<18>, kRowG<21>, kRowG<23>, p.name, p.multiProcessorCount);
+    std::fflush(stdout);
+    const int Ts1[] = {1}, ns8[] = {8};
+    struct SRow { int ty; const char* name; int n_out; int n_in; size_t row_bytes; };
+    const SRow srows[] = {
+        { 18, "gu",         1024, 2048, 784 },   // IQ3_XXS: 8 groups of 98 B a row
+        { 21, "down_iq3s",  2048,  512, 220 },   // IQ3_S: 2 groups of 110 B a row
+        { 23, "down_iq4xs", 2048,  512, 272 },   // IQ4_XS: 2 groups of 136 B a row
+    };
+    for (const SRow& r : srows) {
+        std::vector<Cell> cells = bench(r.ty, r.name, r.n_out, r.n_in, r.row_bytes, Ts1, 1, ns8, 1);
+        const Cell& c = cells[0];
+        const int g = r.ty == 18 ? kRowG<18> : r.ty == 21 ? kRowG<21> : kRowG<23>;
+        std::printf("SWEEP G=%d kernel=%s ty=%d T=1 n=8 ms=%.3f gb_s=%.2f\n", g, r.name, r.ty, c.ms, c.gb);
+        if (r.ty == 18) sweep_regs<18>(r.name, r.n_out, 8, p.multiProcessorCount);
+        else if (r.ty == 21) sweep_regs<21>(r.name, r.n_out, 8, p.multiProcessorCount);
+        else sweep_regs<23>(r.name, r.n_out, 8, p.multiProcessorCount);
+        std::fflush(stdout);
+    }
+    std::printf("SWEEP done: 3 kernels at T=1 n=8 (one SWEEP line each above; mkffn.bat loops FNX_ROW_G 1/2/4/8)\n");
+    std::fflush(stdout);
+}
+
+}  // namespace fnx
 
 // ----------------------------------------------------------------------------
 // --interleave mode (2026-12-09): test the hypothesis that the engine's slow
@@ -286,7 +390,9 @@ static void gu_alloc(Gu& g) {
     delete[] xhH;
     check(cudaMalloc(&g.Y, size_t(MAXT) * n_out * sizeof(float)), "gu Y");
     std::vector<Job> hj(8);
-    for (int e = 0; e < 8; e++) { hj[e].w = e; hj[e].n = 0; for (int k = 0; k < MAXT; k++) { hj[e].y[k]=k; hj[e].out[k]=k; } }
+    // WP14: job.n = 1 - interleave runs at T=1 n=8, the engine's decode operating point (the old n=0 measured
+    // the load-only workload's span under the copy, not the engine's).
+    for (int e = 0; e < 8; e++) { hj[e].w = e; hj[e].n = 1; for (int k = 0; k < MAXT; k++) { hj[e].y[k]=k; hj[e].out[k]=k; } }
     check(cudaMalloc(&g.dj, 8 * sizeof(Job)), "gu dj");
     check(cudaMemcpy(g.dj, hj.data(), 8 * sizeof(Job), cudaMemcpyHostToDevice), "gu dj");
     check(cudaMalloc(&g.dnjobs, sizeof(int)), "gu dnjobs");
@@ -706,11 +812,14 @@ static void run_selflock() {
 }
 
 int main() {
-    bool interleave = false, selflock = false;
+    bool interleave = false, selflock = false, sweep = false, n0 = false;
     for (int a = 1; a < __argc; a++) {
         if (std::strcmp(__argv[a], "--interleave") == 0) interleave = true;
         if (std::strcmp(__argv[a], "--selflock") == 0) selflock = true;
+        if (std::strcmp(__argv[a], "--sweep") == 0) sweep = true;
+        if (std::strcmp(__argv[a], "--n0") == 0) n0 = true;
     }
+    g_job_n0 = n0;
 
     const int Ts[] = {1, 2, 4, 8, 16};   const int nT = 5;
     const int ns[] = {1, 2, 4, 8};        const int nN = 4;
@@ -722,10 +831,14 @@ int main() {
     std::printf("device: %s  SMs=%d  core=%.0f MHz  bus=%d-bit  L2=%d MB  DRAM=%.0f GB/s\n", p.name, p.multiProcessorCount,
                 p.clockRate / 1000.0, p.memoryBusWidth, p.l2CacheSize / 1024 / 1024, p.totalGlobalMem / 1024.0 / 1024.0 / 1024.0);
     std::printf("  concurrentKernels=%d (1=kernels on different streams CAN overlap in exec)\n", p.concurrentKernels);
+    std::printf("MODE=%s\n", g_job_n0
+        ? "n0-legacy (job.n=0: weights load+decode only, token path skipped - the pre-WP14 baseline's workload; the engine never runs this)"
+        : "engine (job.n=T: every job runs the token path for all T window tokens; T=1 n=8 = the engine's decode operating point)");
     std::fflush(stdout);
 
     if (interleave) { run_interleave(); return 0; }
     if (selflock) { run_selflock(); return 0; }
+    if (sweep) { fnx::run_sweep(); return 0; }
 
     std::vector<Cell> gu, iq3s, iq4x;
     try {
@@ -743,30 +856,37 @@ int main() {
         const double d3_gb = size_t(8) * 450560 / (d3_ms * 1e-3) / 1e9;
         const double d4_gb = size_t(8) * 557056 / (d4_ms * 1e-3) / 1e9;
 
-        std::printf("\n--- implied per-layer cost, T=1, n=8 (real Qwen4-35B mix) ---\n");
-        std::printf("  gu  IQ3_XXS : %6.3f ms/layer   %.1f GB/s   (target ~0.48 ms / ~13.4 GB/s)\n", gu_ms, gu_gb);
+        std::printf("\n--- implied per-layer cost, T=1, n=8 (real Qwen4-35B mix, job.n=%s) ---\n", g_job_n0 ? "0 LEGACY" : "T");
+        std::printf("  gu  IQ3_XXS : %6.3f ms/layer   %.1f GB/s   (WP8's in-engine wall ~0.51 ms/launch)\n", gu_ms, gu_gb);
         std::printf("  down IQ3_S  : %6.3f ms/layer   %.1f GB/s\n", d3_ms, d3_gb);
         std::printf("  down IQ4_XS : %6.3f ms/layer   %.1f GB/s\n", d4_ms, d4_gb);
         std::printf("  down (mix)  : %6.3f ms/layer\n", down_ms);
         std::printf("  layer total : %6.3f ms/layer  ->  ~%.1f tok/s (one layer per token, T=1)\n", layer_ms, 1000.0 / layer_ms);
 
-        const double gu_ratio = 0.48 / gu_ms, down_ratio = 0.32 / down_ms;
-        const bool close = gu_ms <= 0.96 && gu_ms >= 0.24 && down_ms <= 0.64 && down_ms >= 0.16;   // target +-2x window
-        std::printf("\n  vs in-context engine target (T=1, n=8, TOPK=8):\n");
-        std::printf("    gu  IQ3_XXS : %1.1fx target  (%.3f ms vs 0.48; %.1f vs ~13.4 GB/s)\n", gu_ratio, gu_ms, gu_gb);
-        std::printf("    down(mix)   : %1.1fx target  (%.3f ms vs 0.32)\n", down_ratio, down_ms);
-        std::printf("\n  %s\n", close ? "PASS: within 2x of in-context engine profile" : "OFF: standalone kernel faster than in-context");
-        if (!close) std::printf("      (%1.1fx gu / %1.1fx down vs target ms; isolated GB/s > in-context)\n", gu_ratio, down_ratio);
-        std::printf("  isolated-vs-in-context gap: hot working set + no engine memory contention; kernel/sizes/grid verified ->\n");
-        std::printf("  not a harness bug. Valid for A/B'ing kernel changes (its purpose); for absolute in-context GB/s, run in-engine.\n");
+        // WP14: the targets are WP8's measured in-engine walls per launch at T=1 (gu_true 20.32-20.63 ms over
+        // 40 launches, down_true 11.04 / 40; logs/wp8-run). With the engine-shape default (job.n=T) both sides
+        // are the same workload, so this is a direct standalone-vs-in-engine comparison; with --n0 it is not
+        // meaningful (load-only vs the real thing) and the numbers are for continuity only.
+        const double gu_target = 0.51, down_target = 0.28;
+        const double gu_ratio = gu_target / gu_ms, down_ratio = down_target / down_ms;
+        const bool close = gu_ms <= 2 * gu_target && gu_ms >= gu_target / 2 && down_ms <= 2 * down_target && down_ms >= down_target / 2;
+        std::printf("\n  vs WP8's measured in-engine wall (T=1, n=8, TOPK=8; job.n=%s):\n", g_job_n0 ? "0 LEGACY - not comparable" : "T");
+        std::printf("    gu  IQ3_XXS : %1.1fx target  (%.3f ms vs %.2f)\n", gu_ratio, gu_ms, gu_target);
+        std::printf("    down(mix)   : %1.1fx target  (%.3f ms vs %.2f)\n", down_ratio, down_ms, down_target);
+        std::printf("\n  %s\n", close ? "PASS: within 2x of the in-engine wall" : "OFF: outside 2x of the in-engine wall");
+        if (!close) std::printf("      (%1.1fx gu / %1.1fx down vs target ms)\n", gu_ratio, down_ratio);
+        if (g_job_n0) {
+            std::printf("  NOTE: this run is the legacy job.n=0 workload - the engine never runs it (WP8); the\n");
+            std::printf("  numbers are for continuity with the pre-WP14 baseline only. Rerun without --n0 for\n");
+            std::printf("  the engine's shape (WP8: sustained n=1 gu 0.500 ms == the in-engine 0.504 within 1%).\n");
+        }
 
 #ifdef FNX_DIAG
         std::printf("\n--- diag ---\n");
         std::printf("  device: %s  %d SMs  core=%.0f MHz  256-bit  L2=%d MB  %d GB DRAM (~256 GB/s spec)\n", p.name, p.multiProcessorCount,
                     p.clockRate / 1000.0, p.l2CacheSize / 1024 / 1024, (int)(p.totalGlobalMem / 1024.0 / 1024.0 / 1024.0));
-        std::printf("  launch (rows_launch, phase 1): BT=128, lanes/row G=%d (kRowG=FNX_ROW_G), rows/block=%d\n", 8, 128 / 8);
-        std::printf("  grid @ n=8,T=1: gu TY=18 (%d,%d)=%d bl  down TY=21/23 (%d,%d)=%d bl  (%d thd/SM)\n", 1024 / 16, 8, 64 * 8, 2048 / 16, 8, 128 * 8, 2048);
-        std::printf("  regs/shared per kernel: build log (nvcc --ptxas-options=-v); occupancy limited by regs, not by 64 KB smem\n");
+        fnx::diag_launch();
+        std::printf("  regs/shared per kernel: this build's log (nvcc --ptxas-options=-v, kept by mkffn.bat) or the OCC lines of --sweep\n");
         std::printf("  achieved of ~256 GB/s: gu %.0f%%  down IQ3_S %.0f%%  down IQ4_XS %.0f%%\n", gu_gb / 256.0 * 100, d3_gb / 256.0 * 100, d4_gb / 256.0 * 100);
 #endif
     } catch (const std::exception& e) {
