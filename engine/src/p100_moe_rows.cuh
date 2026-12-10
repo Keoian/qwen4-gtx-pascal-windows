@@ -921,25 +921,27 @@ inline int rows_g1() {
     return v;
 }
 
-// FNX_ROWS_GU_G (WP10, 9 Dec 2026): 4 gives the IQ3_XXS gate|up rows (TY 18) 4 lanes a row; 0 (the default)
-// keeps kRowG's lanes; 8 gives 8.
+// FNX_ROWS_GU_G (WP10, 9 Dec 2026; WP23, 10 Dec 2026 — the default flipped to 4 on the user's approved
+// full-stack default): 4 (the default) gives the IQ3_XXS gate|up rows (TY 18) 4 lanes a row; 0 or 2 keep
+// kRowG's lanes (the pre-WP23 instantiations — 2 is accepted as a synonym of 0, kRowG being 2); 8 gives 8.
 // WP5's sweep: the standalone gu went 66.7 → 104.5-106.3 GB/s at G=4 and 99.6-128.1 at G=8 (grid fill: 64 →
 // 128/256 blocks on 15 SMs, regs and occupancy unchanged), while the down rows (ngr=2) are optimal at G=2 and stay so.
 // Every phase takes the override (the FNX_ROWS_P2_G1 principle below): a copied-in expert's rows must add their parts in
 // the order a resident one's does, or what is lent would change the values. G changes the shuffle-add order, so the output
-// bits — and potentially the greedy text — can change; WP22's re-gate on the fixed engine: the full stack (this knob
-// at 4 + FNX_ROWS_F32=1 + the PF pair) PASS 96.90% top-1 with the best KL of the eight configs (logs/wp22-run/table.md).
+// bits — and potentially the greedy text — can change; WP22's re-gate on the fixed engine: the full stack (this default
+// + FNX_ROWS_F32=1 + the PF pair) PASS 96.90% top-1 with the best KL of the eight configs (logs/wp22-run/table.md).
 inline int rows_gu_g() {
     static const int v = [] {
         const char* e = std::getenv("FNX_ROWS_GU_G");
-        const int g = e ? std::atoi(e) : 0;
-        if (g != 0 && g != 4 && g != 8) throw std::runtime_error("FNX_ROWS_GU_G: 0 (kRowG's lanes), 4 or 8 lanes a gate|up row");
+        const int g = e ? std::atoi(e) : 4;
+        if (g != 0 && g != 2 && g != 4 && g != 8) throw std::runtime_error("FNX_ROWS_GU_G: 0 or 2 (kRowG's lanes), 4 (the default) or 8 lanes a gate|up row");
         return g;
     }();
     return v;
 }
 
-// FNX_ROWS_F32 (WP13, 9 Dec 2026): 1 = the IQ3 row types' token dot (TY 18 IQ3_XXS gate|up, 21 IQ3_S and
+// FNX_ROWS_F32 (WP13, 9 Dec 2026; WP23, 10 Dec 2026 — the default flipped to 1 on the user's approved
+// full-stack default): 1 = the IQ3 row types' token dot (TY 18 IQ3_XXS gate|up, 21 IQ3_S and
 // 23 IQ4_XS down — this model's experts, and no other type's) accumulates in fp32 instead of on GP104's
 // slow FP16 HFMA2 pipe: WP8 S9 measured the HFMA2 chain as the whole 0.37 ms of the 0.452 ms T=1 launch
 // (the weights+decode floor under it: 0.081 ms), and the fp32-accumulate dot (row_run's F32 path) leaves
@@ -957,8 +959,8 @@ inline int rows_gu_g() {
 inline int rows_f32() {
     static const int v = [] {
         const char* e = std::getenv("FNX_ROWS_F32");
-        const int f = e ? std::atoi(e) : 0;
-        if (f != 0 && f != 1) throw std::runtime_error("FNX_ROWS_F32: 0 (the pre-WP13 bits) or 1 (fp32 accumulation)");
+        const int f = e ? std::atoi(e) : 1;
+        if (f != 0 && f != 1) throw std::runtime_error("FNX_ROWS_F32: 0 (the pre-WP13 bits) or 1 (the default)");
         return f;
     }();
     return v;

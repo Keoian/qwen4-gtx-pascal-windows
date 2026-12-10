@@ -31,19 +31,21 @@ __device__ __forceinline__ const char* moe_expert_(const char* wa, size_t sa, co
     return ep ? ep[e] : wa + (size_t) e * sa;
 }
 
-// FNX_PF_F32 (WP17, 2026-12-09): the prompt path's expert kernels accumulate in fp32 instead
+// FNX_PF_F32 (WP17, 2026-12-09; WP23, 2026-12-10 — the default flipped to 1 on the user's approved
+// full-stack default): the prompt path's expert kernels accumulate in fp32 instead
 // of GP104's HFMA2 pipe — 1/64 the FFMA rate, and the prefill's wall (the experts are 96% of a 512-row
 // read, at the pipe's ~100 GFLOP/s ceiling; logs/wp17-prefill.md). WP13's FNX_ROWS_F32 technique on the
 // tile kernels: the same decoded weights and the same x, converted exactly, two fp32 chains as the half2
 // lanes are, one __fmaf_rn a step. finish_s baked the run's scale into the fp16 weights, so no scale comes
 // off the sums. The bits change (more accurately); TY 18/21/23 only (this model's expert types: gu IQ3_XXS,
 // down IQ3_S and IQ4_XS), the jobv tiles included. Mode 7's kernel and jobv5's 64-row tiles keep the HFMA2
-// path. The off-value is 0 (the default — the pre-WP17 HFMA2 kernels).
+// path. The off-value is 0 (the pre-WP17 HFMA2 kernels). WP22's re-gate on the fixed engine: with
+// FNX_PF_JOBV=4 the stack PASSes at 96.90% top-1, the gate's best KL (logs/wp22-run/table.md).
 int pf_f32() {
     static const int v = [] {
         const char* e = std::getenv("FNX_PF_F32");
-        const int f = e ? std::atoi(e) : 0;
-        if (f != 0 && f != 1) throw std::runtime_error("FNX_PF_F32: 0 (the pre-WP17 kernels) or 1 (fp32 accumulation)");
+        const int f = e ? std::atoi(e) : 1;
+        if (f != 0 && f != 1) throw std::runtime_error("FNX_PF_F32: 0 (the pre-WP17 kernels) or 1 (the default)");
         if (f) std::fprintf(stderr, "fnx: FNX_PF_F32 1: the prompt path's expert kernels accumulate in fp32 (TY 18/21/23)\n");
         return f;
     }();
@@ -734,10 +736,15 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
 }
 
 void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, void* st) {
+    // WP23, 2026-12-10 — the default flipped to 4 on the user's approved full-stack default: mode 4
+    // (lane-fit + next-step prefetch) is bit-identical to mode 0 and removes mode 0's unhidden-host-read
+    // stall (WP17); with FNX_PF_F32=1 (also now the default) the stack reads 275.7 tok/s vs 243.7, and
+    // WP22's re-gate PASSes it at 96.90% top-1 with the best KL (logs/wp22-run/table.md). The off-value
+    // is 0 (the pre-WP17 k_gemm4_job kernel).
     static const int mode = [] {
         const char* e = std::getenv("FNX_PF_JOBV");
-        const int m = e ? std::atoi(e) : 0;
-        if (m < 0 || m > 7) throw std::runtime_error("FNX_PF_JOBV: 0 (k_gemm4_job), 1 (fitted lanes), 2 (also 256 lanes a job), 3 (2, a short job on 1's lanes), 4 (3, the next step's loads ahead), 5 (tiles of 64 rows, two blocks an SM), 6 (down as 5, gate|up as 4) or 7 (down as 5, gate|up with two weight buffers and the words from the expert, IQ2_S as 4)");
+        const int m = e ? std::atoi(e) : 4;
+        if (m < 0 || m > 7) throw std::runtime_error("FNX_PF_JOBV: 0 (k_gemm4_job), 1 (fitted lanes), 2 (also 256 lanes a job), 3 (2, a short job on 1's lanes), 4 (3, the next step's loads ahead; the default), 5 (tiles of 64 rows, two blocks an SM), 6 (down as 5, gate|up as 4) or 7 (down as 5, gate|up with two weight buffers and the words from the expert, IQ2_S as 4)");
         if (m) std::fprintf(stderr, "fnx: FNX_PF_JOBV %d: the prompt path's expert kernel with fitted lanes\n", m);
         return m;
     }();
