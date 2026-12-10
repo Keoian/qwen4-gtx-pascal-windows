@@ -1,0 +1,1 @@
+Write a Python function called merge_intervals that takes a list of closed intervals, each a pair of integers (start, end), merges all overlapping intervals, and returns the merged list sorted by start. Include a docstring and handle the empty list case.

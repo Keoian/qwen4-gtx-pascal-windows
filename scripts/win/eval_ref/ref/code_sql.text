@@ -1,0 +1,10 @@
+
+
+```sql
+SELECT region,
+       SUM(amount) AS total_amount,
+       COUNT(DISTINCT day) AS active_days
+FROM sales
+GROUP BY region
+ORDER BY total_amount DESC;
+```

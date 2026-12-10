@@ -1,0 +1,7 @@
+The following Python function is supposed to return the second largest number in a list, but it fails on some inputs. Explain the bug and give a corrected version:
+
+def second_largest(nums):
+    nums.sort()
+    return nums[-2]
+
+Callers pass lists that may contain duplicates, and some callers must not have their list modified.

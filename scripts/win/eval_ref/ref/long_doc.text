@@ -1,0 +1,5 @@
+
+
+Your answer should be two or three sentences and should draw on at least two distinct parts of the passage.
+
+The passage argues that swapping and caching depend on locality because their benefit rests on the ratio between the cost of moving state and the cost of recomputing it; when working sets grow, that ratio shrinks

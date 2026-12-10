@@ -1,0 +1,5 @@
+Below is a short exchange between a user and an assistant. Continue as the assistant, answering the last user message.
+
+User: I'm migrating a small Flask app to FastAPI. The routes are simple, but I have a lot of form parsing with request.form.
+Assistant: FastAPI handles forms through the same starlette request object. Install python-multipart, then take a Form parameter in the route signature and the parsing is explicit and typed.
+User: Right, I did that. Now my biggest route is 400 lines of validation glue. What is the idiomatic way to shrink it?

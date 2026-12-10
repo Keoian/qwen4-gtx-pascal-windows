@@ -1,0 +1,5 @@
+
+
+- use: Membership testing: Sets provide O(1) average time complexity for checking if an element exists, making them ideal for validating user input or filtering data.
+- use: Deduplication: Converting a list to a set and back removes duplicate elements while preserving the original data.
+- use:

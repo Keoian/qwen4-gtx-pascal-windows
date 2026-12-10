@@ -1,0 +1,7 @@
+
+
+To determine the time required, we must calculate the net rate of change and the specific volume difference between the starting and target states.
+
+**Step 1: Calculate the Net Filling Rate**
+The tank gains water through filling and loses water through emptying simultaneously.
+$$ \text{Net Rate} =

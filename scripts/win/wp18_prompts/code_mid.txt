@@ -1,0 +1,4 @@
+Continue this C++ function so that it returns true if and only if the input string is a valid decimal integer, optionally prefixed with a single minus sign, with no other characters and at least one digit:
+
+bool is_integer(const std::string& s) {
+    if (s.empty()) return false;

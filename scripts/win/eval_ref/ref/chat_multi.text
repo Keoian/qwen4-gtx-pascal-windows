@@ -1,0 +1,4 @@
+
+Assistant: Move the validation into a Pydantic model and let FastAPI do the coercion. The route body should then be the business logic only.
+User: That worked. The route is 30 lines now. But I have a shared dependency that reads a config file on every request.
+Assistant:

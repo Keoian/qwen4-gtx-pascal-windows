@@ -1,0 +1,11 @@
+
+
+def merge_intervals(intervals):
+    """
+    Merge all overlapping intervals and return the merged list sorted by start.
+
+    Args:
+        intervals: A list of closed intervals, each represented as a tuple (start, end).
+
+    Returns:
+        A list of merged intervals sorted by start.

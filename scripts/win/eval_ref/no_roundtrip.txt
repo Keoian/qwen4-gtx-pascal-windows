@@ -1,0 +1,6 @@
+# Prompts whose ids are NOT the tokenization of any text - the tokenizer's round-trip check
+# (ids -> detok -> text -> enc -> ids) does not apply to them. WP21: warmup_degen is WP17's
+# degenerate serve warm-up (the synthetic ids 100,200,300 of bench.ps1's warm-up request), kept
+# in the gate's prompt set as a degenerate-input case; its .ids is the csv of its .bin by
+# construction. Everything else in prompts/ must round-trip exactly.
+warmup_degen

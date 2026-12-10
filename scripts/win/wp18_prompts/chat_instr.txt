@@ -1,0 +1,1 @@
+Reply with exactly three lines. Line 1: the word "apple" in uppercase. Line 2: the number 42 written as a word. Line 3: the first five letters of the alphabet, comma-separated, no spaces. Add no other text, no greetings, no explanations.

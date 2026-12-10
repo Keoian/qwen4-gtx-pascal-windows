@@ -1,0 +1,1 @@
+You are a helpful coding assistant. A user asks: "My GitHub Actions workflow keeps failing at the 'Setup Node' step with 'error: Could not find compatible version'. The workflow says node-version: 22. I'm on a runner image from last year. What is the most likely cause and the quickest fix?" Answer in under 120 words, concrete steps only.

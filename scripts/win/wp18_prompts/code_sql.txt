@@ -1,0 +1,1 @@
+I have a table sales(id INTEGER, region TEXT, amount REAL, day TEXT) with one row per sale. Write a SQLite query that returns, for each region, the total amount and the number of days on which that region had at least one sale, ordered by total amount descending.

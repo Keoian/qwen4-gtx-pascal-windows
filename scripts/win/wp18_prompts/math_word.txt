@@ -1,0 +1,1 @@
+A tank holds 120 liters. It fills at 40 liters per minute and empties at 25 liters per minute. The tank starts one-quarter full. How many minutes does it take to become three-quarters full? Show the reasoning step by step, then give the final answer as a whole number or a simple fraction.

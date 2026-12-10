@@ -1,0 +1,22 @@
+model loaded: vocab 248320, threads 6, run
+chat_help: prompt 79 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+chat_instr: prompt 61 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+chat_multi: prompt 124 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+code_fix: prompt 71 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+code_mid: prompt 63 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+code_py: prompt 50 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+code_sql: prompt 58 tokens, 44 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+degen_rep: prompt 42 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+list_facts: prompt 30 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+long_doc: prompt 954 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+long_med: prompt 390 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+math_proof: prompt 59 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+math_solve: prompt 46 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+math_word: prompt 69 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+prose_cont: prompt 60 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+prose_essay: prompt 53 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+prose_story: prompt 65 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+puzzle: prompt 159 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+summarize: prompt 164 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+translate: prompt 60 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr
+warmup_degen: prompt 3 tokens, 64 continuation tokens, steps to C:\git\ai\orchestration\logs\wp18-run\ref.lgr

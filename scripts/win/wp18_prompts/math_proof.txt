@@ -1,0 +1,1 @@
+Prove that for every positive integer n, the sum 1 + 2 + 4 + ... + 2^(n-1) equals 2^n - 1. Give either an induction proof or a telescoping argument, whichever is cleaner, and state each step's justification.

@@ -1,0 +1,1 @@
+Solve for x and y over the reals: x + y = 7 and x^2 + y^2 = 25. Show the substitution or identity you use, and list both solutions as ordered pairs.

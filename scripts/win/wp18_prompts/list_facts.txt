@@ -1,0 +1,1 @@
+List exactly ten common uses of set data structures in Python programs. Format each as "- use: one-sentence explanation". No introduction, no conclusion.
