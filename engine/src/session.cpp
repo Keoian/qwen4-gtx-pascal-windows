@@ -634,6 +634,26 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     double keep_ema = 0.0;           // the drafts the request's recent blocks kept (decayed)
     long keep_n = 0, sure_n = 0;     // its blocks so far; its rounds that could have had one
     double lk_tok = 0.0, all_tok = 0.0;   // the request's recent tokens from lookup runs, and all of them (decayed)
+    // FNX_DRAFT_SKIP (WP19): the draft layer's d1 call is unconditional today — it feeds the DFlash2 share
+    // gate, the lookup's consistency check and the chain, and chain_len() cannot return 0 ("at least d1: its
+    // acceptance stays measured (it pays above ~8% anyway)"). On text where the chain does not stand (the
+    // bench's synthetic prompt: 0 of 162) that is ~4 ms a round for nothing. P = the probe period: every
+    // P-th round runs the full path (the acceptance EMA refreshes, the draft layer's cells stay semi-current,
+    // the policy recovers when the text changes); the rounds between skip d1 while position 0's decayed
+    // acceptance (the tried/stood counters chain_len reads) is below MINP — a standing draft saves a whole
+    // ~33 ms round and d1 costs ~3.2 ms gpu, so ~10% is the break-even. The tokens cannot move: a verify
+    // window's accepted prefix is the model's greedy output whatever rows it was given. Default 0 = off.
+    // Inactive under FNX_DRAFT_STOP_ISO / FNX_DRAFT_LOG / FNX_DFLASH2_MODE >= 2 (those policies own d1).
+    const int dskip_p = (int) env_int("FNX_DRAFT_SKIP", 0);
+    const double dskip_minp = cost_env("FNX_DRAFT_SKIP_MINP", 0.10);
+    if (dskip_p < 0 || dskip_p > 64) throw std::runtime_error("FNX_DRAFT_SKIP: 0 (off) or a probe period of 1..64");
+    const bool dskip_on = dskip_p > 0 && d2_mode <= 1 && iso_set == nullptr && d2_log == nullptr;
+    if (dskip_p && !dskip_on)
+        std::fprintf(stderr, "fnx: FNX_DRAFT_SKIP %d: inactive under this request's DFlash2/STOP_ISO/trace settings\n", dskip_p);
+    else if (dskip_on)
+        std::fprintf(stderr, "fnx: FNX_DRAFT_SKIP %d: the draft layer's d1 call is skipped while position 0's acceptance stays under %.2f (every %d-th round probes)\n",
+                     dskip_p, dskip_minp, dskip_p);
+    long dskip_round = 0;
     Finish fin = Finish::length;
     for (;;) {
         if (stop && stop->load()) {
@@ -853,13 +873,23 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
 #endif
         mtp_d1 = -1, mtp_p1 = 0.0;
+        // FNX_DRAFT_SKIP: the decision reads the same counters chain_len reads; a skipped round offers
+        // nothing (the window verifies its one row), and the probe round every P-th keeps the measurement —
+        // and the draft layer's cells — alive.
+        const bool dskip_this = dskip_on && dskip_round >= dskip_p && (dskip_round % dskip_p) != 0 &&
+                                tried[0] >= 4.0 && stood[0] / tried[0] < dskip_minp;
+        ++dskip_round;
         if (!d2_have) {
-            d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
-            mtp_d1 = d1;
-            if (!e_.last_draft_cands.empty()) {
-                double sum = 0.0;
-                for (const auto& c : e_.last_draft_cands) sum += std::exp((double) c.first - (double) e_.last_draft_cands[0].first);
-                mtp_p1 = 1.0 / sum;
+            if (dskip_this) {
+                d1 = -1;   // no draft-layer call this round (WP19): the window is its one row
+            } else {
+                d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+                mtp_d1 = d1;
+                if (!e_.last_draft_cands.empty()) {
+                    double sum = 0.0;
+                    for (const auto& c : e_.last_draft_cands) sum += std::exp((double) c.first - (double) e_.last_draft_cands[0].first);
+                    mtp_p1 = 1.0 / sum;
+                }
             }
         }
         const double d1_p1 = dp_p1, d1_q = dp_q;
@@ -932,6 +962,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // the MTP chain: each draft from the draft layer's own row for the one before
         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
         // chain cost prose ~0.9 ms a round)
+        if (d1 < 0) {   // FNX_DRAFT_SKIP: this round offered nothing — not a draft round (the stats stay honest)
+            drafts.clear(), qs.clear();
+            continue;
+        }
         mtp_round = true;
         round_arm = 0;
         if (iso_set != nullptr) {   // FNX_DRAFT_STOP_ISO: up to K drafts while the estimated survival holds

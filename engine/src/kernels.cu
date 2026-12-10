@@ -2954,6 +2954,20 @@ bool dense_h(const Q8Segs& g, int rows, int cols, const block_q8_1* y, int T, cu
     return true;
 }
 #endif
+// WP19: the rows-per-warp threshold as an env override (default = the compiled FNX_Q8S_R4_T, dense.cuh).
+// R changes only how many matrix rows a warp carries — every row's sum takes the same steps in the same
+// order whatever the choice (q8s_run's contract) — so the bits do not move. The head (248,320 rows),
+// qkvz (12,288) and qkv (9,216) all run R=2 at T=2 today; =2 puts them on R=4 there. Read once.
+int q8s_r4_t() {
+    static const int v = [] {
+        const int c = FNX_Q8S_R4_T;
+        const int e = (int) env_int("FNX_Q8S_R4_T", c);
+        if (e < 1 || e > 16) throw std::runtime_error("FNX_Q8S_R4_T: 1..16, or absent for the compiled " + std::to_string(c));
+        if (e != c) std::fprintf(stderr, "fnx: FNX_Q8S_R4_T %d: 4 rows a warp from %d window rows on (compiled %d)\n", e, e, c);
+        return e;
+    }();
+    return v;
+}
 template <bool SEG>
 void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st) {
     if (cols % 16) throw std::runtime_error("q8s_gemv: columns must be a multiple of 16");
@@ -2989,7 +3003,7 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
             q8s_run<SEG>(h, rows, cols, (const char*) y + (size_t) 8 * (cols / 32) * sizeof(block_q8_1), T - 8, st);
             return;
         }
-        if (rows >= 8192 && T >= FNX_Q8S_R4_T) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        if (rows >= 8192 && T >= q8s_r4_t()) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
         else if (rows >= 2048) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
 #endif
         else if (rows >= 4096) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
@@ -3044,7 +3058,7 @@ void q16_gemv(const int8_t* q, const float* d16, int rows, int cols, const void*
     int8_t* tq;
     float* td;
     twin_of(y, cols, tq, td);
-    if (T >= FNX_Q8S_R4_T) {
+    if (T >= q8s_r4_t()) {
         if (tq) q16_launch<4, true>(g, rows, cols, yq, tq, td, T, s);
         else q16_launch<4, false>(g, rows, cols, yq, nullptr, nullptr, T, s);
     } else {

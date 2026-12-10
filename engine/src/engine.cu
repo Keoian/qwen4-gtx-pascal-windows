@@ -2091,9 +2091,19 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const bool plan_in_router = live && !b.probe_cnt;
     // FNX_OVER_MIN_T: a two-token window has few misses and loses more than it gains; a wide one (an edit) has long copies
     static const int over_min_t = (int) env_int("FNX_OVER_MIN_T", 3);
+    // FNX_OVER_T1 (WP9): a one-token window too. Its warm misses are the biggest of any window (the routing churns the arena:
+    // ~212 MB a round at 13 GB/s ≈ 16 ms of k_cache_copy on the window stream — the profiler's "cache" bucket), and the over
+    // path's phase 1 hides them beside the copy on st3. Measured 2026-12-09 (GEN 8, Q2_K_XL, default otherwise): the T=1
+    // window 65.9 -> 59.0 ms, the cache bucket 16.9 -> 3.0, greedy tokens identical. T=2 stays out: its warm misses are few
+    // (5-7 ms) and the two-phase split costs more than it hides (window +0.2..+2.2 ms). Default off: nothing changes without it.
+    static const bool over_t1 = [] {
+        const bool on = env_flag("FNX_OVER_T1");
+        if (on) std::fprintf(stderr, "fnx: FNX_OVER_T1: the one-token window takes the over path (the copy beside phase 1)\n");
+        return on;
+    }();
     // the copy engine (FNX_P100_DMA) takes no SM from the rows: overlap at every window size
     const bool dma = b.dma != nullptr;
-    const bool over = live && plan_in_router && b.st3 && b.xh16 && !sh_in && (T >= over_min_t || dma);
+    const bool over = live && plan_in_router && b.st3 && b.xh16 && !sh_in && (T >= over_min_t || dma || (over_t1 && T == 1));
     // FNX_FOLD (IDEJE 39): a window's small launches in their neighbours, a launch less a layer each. 1: the plan's jobs marked and its
     // list sent to the copy engine in the router's last block; 2: the rows to f16 in the router's blocks; 4: the guessed experts' plan
     // and publish in one launch
