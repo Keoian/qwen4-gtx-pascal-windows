@@ -1971,15 +1971,39 @@ __global__ void k_ring_big_out(Ring r, float* x, int T, const unsigned* tagp, in
 
 size_t ring_in_words(int rows) { return (size_t) 2 * RSTEPS * rows * RCH * 2; }
 size_t ring_ag_words(int rows) { return (size_t) 2 * rows * N * 2; }
+// WP20 (Scream-1070): the one card's MoE fold - ring_x's addend for every row of x (the routed experts'
+// weighted rows plus the gated shared row), the sum the prompt path makes with k_pfr_addend (prefill.cu).
+__global__ void k_moe_fold(float* __restrict__ x, const float* __restrict__ part, const float* __restrict__ topw,
+                           const float* __restrict__ logits, int T, const float* __restrict__ lat) {
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < (size_t) T * N; e += (size_t) gridDim.x * blockDim.x) {
+        const int t = (int) (e / N), i = (int) (e % N);
+        float s = 0.f;
+        if (lat) s = lat[(size_t) t * N + i];   // edge0_patch.py: U's output
+        else {
+#pragma unroll
+            for (int k = 0; k < TOPK; ++k) s = fmaf(topw[t * TOPK + k], part[((size_t) t * TOPK + k) * N + i], s);
+        }
+        x[e] = fmaf(sigm(logits[(size_t) t * (NEXP + 1) + NEXP]), part[((size_t) T * TOPK + t) * N + i], s);
+    }
+}
+
 
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m) {
     ring_call_check(call, "ring_sum");
     if (T > r.rows) throw std::runtime_error("ring_sum: more rows than the ring's buffers hold");
 #if FNX_NCARD == 1
-    // one card (Scream-1070): the card computed the whole FF width of every row, so x already holds the
-    // finished sums — the ring has nothing to gather and the round is the identity (the buffers are allocated,
-    // one word, and never touched)
-    (void) r; (void) x; (void) T; (void) tag; (void) st; (void) m;
+    // one card (Scream-1070): the card computed the whole FF width of every row, so the ring has nothing to
+    // gather between cards — but the round still owes x the fold itself: with a RingMoe, x must become the
+    // routed experts' weighted rows plus the gated shared row (ring_x's addend, the fold k_pfr_addend makes
+    // for the prompt path). The moe kernels leave their per-expert partials in m.part and never write x, so
+    // without this fold bo_f stays zero and every window loses every layer's FFN output (WP20: the
+    // real-prompt greedy collapse - logs/wp20-rootcause.md). The bo_a rounds carry no RingMoe: identity.
+    if (m.part) {
+        const int grid = (int) (((size_t) T * N + 255) / 256);
+        k_moe_fold<<<grid, 256, 0, (cudaStream_t) st>>>(x, m.part, m.topw, m.logits, T, m.lat);
+        ck_launch("ring_sum fold");
+    }
+    (void) r; (void) tag; (void) call;
     return;
 #else
     if (r.flags && T > MAXT) {
